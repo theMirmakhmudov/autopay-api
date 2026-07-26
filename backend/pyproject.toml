@@ -10,6 +10,18 @@ readme = "README.md"
 authors = [
     { name = "AvtoPaymentBot", email = "multicode.me@gmail.com" }
 ]
+license = { text = "MIT License" }
+urls = { Repository = "https://github.com/themirmakhmudov/AutoPay-API" }
+keywords = ["telegram", "bot", "payment", "gateway", "aiogram", "fastapi"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Software Development :: Libraries :: Python Modules"
+]
 requires-python = ">=3.11"
 dependencies = [
     "fastapi",

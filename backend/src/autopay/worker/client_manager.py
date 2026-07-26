@@ -149,7 +149,9 @@ class ClientManager:
                     admin_msg = f"🚨 <b>Merchant Disconnected</b>\n\nMerchant ID: <code>{merchant.id}</code>\nPhone: <code>{merchant.phone_number}</code>\n\nThe userbot session was terminated. They have been automatically marked as disconnected."
                     for admin_id in admin_ids:
                         try:
-                            await bot.send_message(chat_id=admin_id, text=admin_msg, parse_mode="HTML")
+                            await bot.send_message(
+                                chat_id=admin_id, text=admin_msg, parse_mode="HTML"
+                            )
                         except Exception as e:
                             pass
 

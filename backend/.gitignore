@@ -10,3 +10,6 @@ config.yml
 dist/
 *.egg-info/
 payment_system.db
+*.session
+.agents/
+.ruff_cache/

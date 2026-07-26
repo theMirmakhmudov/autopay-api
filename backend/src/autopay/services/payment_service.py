@@ -9,6 +9,7 @@ from typing import Optional
 import httpx
 from sqlalchemy.orm import Session
 
+from autopay.models.payment import PaymentIntent, ProcessedPayment
 from autopay.repositories.payment_repo import PaymentRepository
 from autopay.schemas.payload import (
     CreatePaymentRequest,
@@ -158,6 +159,48 @@ class PaymentService:
             return {"status": "PROCESSED_UNMATCHED", "payment": None, "amount": amount_tiyins}
 
 
+    def get_stats(self) -> dict:
+        total_intents = self.db.query(PaymentIntent).count()
+        paid_intents = self.db.query(PaymentIntent).filter(PaymentIntent.status == "PAID").count()
+        total_payments = self.db.query(ProcessedPayment).count()
+
+        return {
+            "total_intents": total_intents,
+            "paid_intents": paid_intents,
+            "total_payments": total_payments,
+        }
+
+    def get_revenue_tiyins(self) -> int:
+        from sqlalchemy import func
+        return self.db.query(func.sum(PaymentIntent.expected_amount_tiyins)).filter(
+            PaymentIntent.status == "PAID"
+        ).scalar() or 0
+
+    def get_recent_transactions(self, limit: int = 5) -> list[ProcessedPayment]:
+        return self.db.query(ProcessedPayment).order_by(
+            ProcessedPayment.date_received.desc()
+        ).limit(limit).all()
+
+    def get_recent_unparsed_errors(self, limit: int = 5):
+        from autopay.models.payment import UnparsedMessage
+        return self.db.query(UnparsedMessage).filter(
+            UnparsedMessage.is_resolved == False
+        ).order_by(UnparsedMessage.date_received.desc()).limit(limit).all()
+
+    def get_payments_paginated(self, offset: int, limit: int):
+        from autopay.models.payment import Merchant
+        total_count = self.db.query(ProcessedPayment).count()
+        payments = (
+            self.db.query(ProcessedPayment, Merchant)
+            .join(Merchant, ProcessedPayment.merchant_id == Merchant.id)
+            .order_by(ProcessedPayment.date_received.desc())
+            .offset(offset)
+            .limit(limit)
+            .all()
+        )
+        return payments, total_count
+
+
 async def fire_webhook_with_retry(
     webhook_url: str,
     processed_payment_id: str,
@@ -199,3 +242,4 @@ async def fire_webhook_with_retry(
                 await asyncio.sleep(wait)
 
     logger.error(f"Webhook permanently failed after 3 attempts for intent {intent_id}")
+

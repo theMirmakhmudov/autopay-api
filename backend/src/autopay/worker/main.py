@@ -5,10 +5,12 @@ import os
 import sentry_sdk
 
 from autopay.core.config import settings
-from autopay.worker.aiogram_bot import API_HASH, API_ID, bot, dp, set_client_manager, set_menus
+from autopay.worker.aiogram_bot import bot, dp, set_client_manager, set_menus
 from autopay.worker.client_manager import ClientManager
 
 BOT_TOKEN = settings.MANAGEMENT_BOT_TOKEN
+API_ID = settings.TELEGRAM_API_ID
+API_HASH = settings.TELEGRAM_API_HASH
 
 sentry_dsn = os.getenv("SENTRY_DSN")
 if sentry_dsn:
