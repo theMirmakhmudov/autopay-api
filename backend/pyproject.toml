@@ -60,7 +60,7 @@ package-dir = {"" = "src"}
 where = ["src"]
 
 [tool.setuptools.package-data]
-autopay = ["alembic/*", "alembic/**/*", "alembic.ini", "config.yml"]
+autopay = ["alembic/*", "alembic/**/*", "alembic.ini"]
 
 [tool.ruff]
 line-length = 100
