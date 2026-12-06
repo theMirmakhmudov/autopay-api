@@ -11,16 +11,16 @@
 
 ---
 
-This application uses Telegram Userbots via the **Telethon** library to intercept incoming transaction notifications from popular payment systems (Click, Payme, Uzcard, Humo) on behalf of merchants. It acts as an integration middleware: parsing transaction SMS/Messages in real-time and automatically firing **Webhooks** to your backend server.
+This application uses Telegram Userbots via the **Telethon** library to intercept incoming transaction notifications (currently active for `@humocardbot`, with parser foundations for Click, Payme, Uzcard, and CardXabar) on behalf of merchants. It acts as an integration middleware: parsing transaction notifications in real-time and automatically firing **Webhooks** (plus live **WebSocket** updates) to your backend server.
 
 ## ✨ Features
 
 - 🏢 **Multi-Merchant Support:** Manages concurrent Telegram Userbots for multiple independent merchants dynamically.
 - 🔒 **Private Whitelisting (Closed Bot):** The bot is completely closed to the public. The main administrator must explicitly add a new merchant's Telegram ID via the **Admin Control Panel** before they can register.
-- 🧠 **Smart Payment Parser:** Uses advanced regex to instantly interpret and normalize transaction amounts from Click, Payme, Uzcard, Humo, and CardXabar notification bots.
-- ⚡ **Collision Management (Uzbekistan UX):** Temporarily augments subsequent identical transaction requests by exactly +1 UZS (100 tiyins) to maintain uniqueness for idempotent processing without using decimals, bypassing the fractional input limitations of popular Uzbek banking apps.
-- 🔗 **Secure Webhook Integration:** Instantly fires asynchronous HTTP webhooks signed with an HMAC (SHA-256) signature for verified backend processing.
-- 🛡️ **Background Health Checking:** An asynchronous daemon runs every 5 minutes to verify if merchant sessions are active and automatically restarts broken connections.
+- 🧠 **Smart Payment Parser:** Uses regex to interpret and normalize transaction amounts from `@humocardbot` notifications (supporting Uzbek/Russian messages, comma/dot formatting, and optional receiving card filtering), with modular parser foundations for Click, Payme, Uzcard, and CardXabar.
+- ⚡ **Collision Management (Uzbekistan UX):** Allocates the lowest free `+1 UZS` (`100` tiyin) slot up to `+50 UZS` (returning HTTP `429` if all 51 slots are occupied) to keep identical-amount payments unique without decimals.
+- 🔗 **Secure Webhook Integration:** Instantly fires asynchronous HTTP webhooks signed with an HMAC (SHA-256) signature and SSRF URL validation, alongside authenticated WebSocket status streams.
+- 🛡️ **Background Health Checking:** An asynchronous daemon checks merchant sessions every 5 minutes, reconnects dropped clients, and alerts both the merchant and admins if a session is revoked.
 - ☁️ **Cloudflare Tunnel Ready:** Built-in tools to seamlessly connect your local or VPS deployments to the public internet securely using Cloudflare Tunnels (Zero Trust) without opening any ports.
 
 ---
@@ -72,7 +72,7 @@ Once a merchant's Telegram ID is whitelisted by the Admin, they can send `/start
 The bot will guide them to:
 1. Send their phone number.
 2. Enter the Telegram Login Code to authenticate the Userbot.
-3. Once connected, they can generate payment links (`/create`), view their credentials (`/credentials`), and set their destination webhook (`/setwebhook`).
+3. Once connected, they can view their credentials (`/credentials`), set their webhook URL (`/setwebhook`), filter by receiving card last 4 digits (`/setcard` / `/unsetcard`), or disconnect (`/disconnect`), and create payments via the REST API (`POST /api/v1/payments/`).
 
 ---
 

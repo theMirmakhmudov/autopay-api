@@ -11,18 +11,23 @@ class MerchantService:
         self.db = db
 
     def get_all_merchants(self) -> List[Merchant]:
-        return self.db.query(Merchant).all()
+        return list(self.db.query(Merchant).all())
 
     def get_connected_merchants_count(self) -> int:
-        return self.db.query(Merchant).filter(Merchant.is_connected == True).count()
+        return int(self.db.query(Merchant).filter(Merchant.is_connected == True).count())
 
     def get_total_merchants_count(self) -> int:
-        return self.db.query(Merchant).count()
+        return int(self.db.query(Merchant).count())
 
     def get_merchant_by_id(self, merchant_id: str) -> Optional[Merchant]:
         return self.db.query(Merchant).filter(Merchant.id == merchant_id).first()
 
     def get_merchant_by_telegram_id(self, telegram_id: int) -> Optional[Merchant]:
+        merchant = (
+            self.db.query(Merchant).filter(Merchant.telegram_id == str(telegram_id)).first()
+        )
+        if merchant:
+            return merchant
         merchant_name = f"Merchant_{telegram_id}"
         return self.db.query(Merchant).filter(Merchant.name == merchant_name).first()
 
@@ -43,7 +48,7 @@ class MerchantService:
         if not merchant:
             return False
         merchant.is_connected = False
-        merchant.session_string = None
+        merchant.encrypted_session = None
         self.db.commit()
         return True
 
@@ -51,9 +56,9 @@ class MerchantService:
         merchant = self.get_merchant_by_telegram_id(telegram_id)
         if merchant:
             merchant.is_connected = False
-            merchant.session_string = None
+            merchant.encrypted_session = None
             self.db.commit()
-            return merchant.id
+            return str(merchant.id)
         return None
 
     def set_receiving_card_mask(self, telegram_id: int, mask: str) -> bool:
@@ -65,7 +70,7 @@ class MerchantService:
         return False
 
     def unset_receiving_card_mask(self, telegram_id: int) -> bool:
-        merchant = self.db.query(Merchant).filter(Merchant.telegram_id == str(telegram_id)).first()
+        merchant = self.get_merchant_by_telegram_id(telegram_id)
         if merchant:
             merchant.receiving_card_mask = None
             self.db.commit()
@@ -73,7 +78,7 @@ class MerchantService:
         return False
 
     def set_webhook_url(self, telegram_id: int, url: str) -> bool:
-        merchant = self.db.query(Merchant).filter(Merchant.telegram_id == str(telegram_id)).first()
+        merchant = self.get_merchant_by_telegram_id(telegram_id)
         if merchant:
             merchant.webhook_url = url
             self.db.commit()
@@ -86,7 +91,7 @@ class MerchantService:
         Returns (Merchant, is_new, raw_api_key)
         """
         merchant_name = f"Merchant_{telegram_id}"
-        merchant = self.db.query(Merchant).filter(Merchant.name == merchant_name).first()
+        merchant = self.get_merchant_by_telegram_id(telegram_id)
 
         is_new = False
         raw_api_key = ""
@@ -103,6 +108,8 @@ class MerchantService:
             )
             self.db.add(merchant)
             is_new = True
+        elif not merchant.telegram_id:
+            merchant.telegram_id = str(telegram_id)
 
         merchant.encrypted_session = encrypted_session
         merchant.phone_number = phone

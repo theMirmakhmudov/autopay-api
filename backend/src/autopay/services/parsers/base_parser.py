@@ -35,11 +35,15 @@ class BaseParser:
         # If it has only comma
         elif "," in amount_str:
             # If the comma is exactly 2 places from the end (e.g. 35000,00), it's a decimal
-            if amount_str[-3] == ",":
+            if len(amount_str) >= 3 and amount_str[-3] == ",":
                 amount_str = amount_str.replace(",", ".")
             else:
                 # Otherwise it's probably a thousands separator (e.g. 500,000)
                 amount_str = amount_str.replace(",", "")
+        # If it has only dot(s), treat multiple dots or 3-digit trailing group as thousands (35.000 / 1.000.000)
+        elif "." in amount_str:
+            if amount_str.count(".") > 1 or len(amount_str.rsplit(".", 1)[1]) == 3:
+                amount_str = amount_str.replace(".", "")
 
         # Remove everything except digits and dot
         clean_str = _NON_DIGIT_PATTERN.sub("", amount_str)

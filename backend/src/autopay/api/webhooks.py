@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, Query
 from sqlalchemy.orm import Session
 
 from autopay.core.database import get_db
@@ -6,7 +6,7 @@ from autopay.core.security import get_current_merchant
 from autopay.models.payment import Merchant
 from autopay.schemas.base import BaseResponse, create_error_response, create_success_response
 from autopay.schemas.payload import TelegramWebhookPayload
-from autopay.services.payment_service import PaymentService
+from autopay.services.payment_service import PaymentService, fire_webhook_with_retry
 
 router = APIRouter()
 
@@ -23,6 +23,7 @@ router = APIRouter()
 )
 def receive_telegram_webhook(
     payload: TelegramWebhookPayload,
+    background_tasks: BackgroundTasks,
     merchant_id: str = Query(
         ..., description="The merchant's unique ID to route this notification correctly"
     ),
@@ -41,6 +42,15 @@ def receive_telegram_webhook(
     if result["status"] in ("PROCESSED_AND_MATCHED", "PROCESSED_UNMATCHED"):
         payment = result["payment"]
         matched = result["status"] == "PROCESSED_AND_MATCHED"
+        if matched and payment and result.get("webhook_url"):
+            background_tasks.add_task(
+                fire_webhook_with_retry,
+                result["webhook_url"],
+                str(payment.id),
+                str(result["intent_id"]),
+                int(payment.amount_tiyins),
+                result.get("webhook_secret"),
+            )
         return create_success_response(
             data={
                 "matched": matched,

@@ -39,7 +39,7 @@ dependencies = [
     "python-dotenv",
     "alembic",
     "sentry-sdk",
-    "aiogram>=3.4.0"
+    "aiogram>=3.30.0"
 ]
 
 [project.optional-dependencies]
@@ -78,4 +78,3 @@ warn_unused_configs = true
 disallow_untyped_defs = false
 ignore_missing_imports = true
 explicit_package_bases = true
-disable_error_code = ["assignment", "arg-type", "return-value", "var-annotated", "index", "name-defined"]

@@ -416,3 +416,10 @@ After pushing code to the remote repository, you MUST:
 2. Only consider the task complete if the pipeline is green.
 
 - Before executing commands like `git push`, `gh workflow run`, or running PyPI release scripts, you MUST ask the user for explicit permission first. Do not deploy or push changes autonomously without confirmation.
+
+---
+
+# Workspace Cleanup
+
+- Always clean up temporary files, scripts, images, or packages that you created or downloaded for temporary testing, debugging, or processing.
+- Do not leave unused files in scratch directories or the root project folder after a task is completed.

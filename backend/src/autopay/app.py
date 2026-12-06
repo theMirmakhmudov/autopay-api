@@ -20,12 +20,14 @@ from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
 
 from autopay.core.rate_limit import limiter
+from autopay.core.ws_hub import payment_ws_hub
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Database is now managed via Alembic migrations.
     yield
+    await payment_ws_hub.close()
 
 
 app = FastAPI(
@@ -38,7 +40,7 @@ app = FastAPI(
 )
 
 app.state.limiter = limiter
-app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)  # type: ignore[arg-type]
 app.add_middleware(SlowAPIMiddleware)
 
 # Include routers
@@ -54,4 +56,4 @@ def root():
 
 
 if __name__ == "__main__":
-    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=True)
+    uvicorn.run("autopay.app:app", host="0.0.0.0", port=8000, reload=True)

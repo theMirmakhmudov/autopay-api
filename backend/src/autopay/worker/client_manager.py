@@ -21,41 +21,50 @@ class ClientManager:
         self.api_id = api_id
         self.api_hash = api_hash
         self.clients: Dict[str, TelegramClient] = {}
+        self._webhook_tasks: set[asyncio.Task] = set()
 
     async def start_all_clients(self):
         db = SessionLocal()
-        merchants = (
-            db.query(Merchant)
-            .filter(Merchant.is_connected == True, Merchant.encrypted_session != None)
-            .all()
-        )
-        db.close()
-        for merchant in merchants:
-            await self.start_client(merchant)
+        try:
+            merchants = (
+                db.query(Merchant)
+                .filter(Merchant.is_connected == True, Merchant.encrypted_session != None)
+                .all()
+            )
+            for merchant in merchants:
+                await self.start_client(merchant)
+        finally:
+            db.close()
 
     async def start_client(self, merchant: Merchant):
         if merchant.id in self.clients:
             return
+        if not merchant.encrypted_session:
+            return
 
-        plain_session = decrypt_session(merchant.encrypted_session)
-        client = TelegramClient(StringSession(plain_session), self.api_id, self.api_hash)
-
-        # Capture merchant_id in closure to avoid late-binding bugs
         merchant_id = merchant.id
 
-        @client.on(events.NewMessage(incoming=True))
-        async def handler(event):
-            sender = await event.get_sender()
-            sender_username = (getattr(sender, "username", None) or "").lower()
+        try:
+            plain_session = decrypt_session(merchant.encrypted_session)
+            client = TelegramClient(StringSession(plain_session), self.api_id, self.api_hash)
 
-            if sender_username not in KNOWN_BOT_USERNAMES:
+            @client.on(events.NewMessage(incoming=True))
+            async def handler(event):
+                sender = await event.get_sender()
+                sender_username = (getattr(sender, "username", None) or "").lower()
+
+                if sender_username not in KNOWN_BOT_USERNAMES:
+                    return
+
+                logger.info(f"[{merchant_id}] Notification from @{sender_username}")
+                await self._handle_message(event, merchant_id, sender_username)
+
+            await client.connect()
+            if not await client.is_user_authorized():
+                logger.warning(f"Session unauthorized/revoked for merchant {merchant_id}")
+                await client.disconnect()
                 return
 
-            logger.info(f"[{merchant_id}] Notification from @{sender_username}")
-            await self._handle_message(event, merchant_id, sender_username)
-
-        try:
-            await client.start()
             self.clients[merchant_id] = client
             logger.info(f"Userbot started for merchant {merchant_id}")
         except Exception as e:
@@ -92,11 +101,17 @@ class ClientManager:
 
                 # Fix #2 + #10: Properly async, 3-attempt retry
                 if webhook_url:
-                    asyncio.create_task(
+                    task = asyncio.create_task(
                         fire_webhook_with_retry(
-                            webhook_url, payment.id, intent_id, payment.amount, webhook_secret
+                            webhook_url,
+                            str(payment.id),
+                            str(intent_id),
+                            int(payment.amount_tiyins),
+                            webhook_secret,
                         )
                     )
+                    self._webhook_tasks.add(task)
+                    task.add_done_callback(self._webhook_tasks.discard)
 
                 # Webhook fires silently. We don't spam the merchant bot anymore.
                 pass
@@ -119,46 +134,55 @@ class ClientManager:
             int(x.strip()) for x in settings.ADMIN_TELEGRAM_IDS.split(",") if x.strip().isdigit()
         ]
 
-        # We must copy keys because we might modify the dict during iteration
-        for merchant_id, client in list(self.clients.items()):
-            try:
-                await client.get_me()
-            except errors.UnauthorizedError:
-                logger.warning(f"Session revoked or unauthorized for merchant {merchant_id}")
+        try:
+            # We must copy keys because we might modify the dict during iteration
+            for merchant_id, client in list(self.clients.items()):
+                try:
+                    if not client.is_connected():
+                        await client.connect()
+                    await client.get_me()
+                except errors.UnauthorizedError:
+                    logger.warning(f"Session revoked or unauthorized for merchant {merchant_id}")
 
-                # Mark as disconnected
-                merchant = db.query(Merchant).filter(Merchant.id == merchant_id).first()
-                if merchant:
-                    merchant.is_connected = False
-                    db.commit()
+                    # Mark as disconnected
+                    merchant = db.query(Merchant).filter(Merchant.id == merchant_id).first()
+                    if merchant:
+                        merchant.is_connected = False
+                        db.commit()
 
-                    # Try notifying the merchant
-                    if merchant.name.startswith("Merchant_"):
-                        telegram_user_id = int(merchant.name.split("_")[1])
-                        alert_msg = "⚠️ <b>CRITICAL ALERT</b> ⚠️\n\nYour Telegram session was disconnected or revoked! The bot can no longer read incoming payments.\n\nPlease use /start to reconnect your account immediately."
-                        try:
-                            await bot.send_message(
-                                chat_id=telegram_user_id, text=alert_msg, parse_mode="HTML"
-                            )
-                        except Exception as e:
-                            logger.error(
-                                f"Failed to notify merchant {merchant_id} of disconnect: {e}"
-                            )
+                        # Try notifying the merchant
+                        raw_tg_id = merchant.telegram_id
+                        if not raw_tg_id and merchant.name.startswith("Merchant_"):
+                            raw_tg_id = merchant.name.split("_", 1)[1]
+                        if bot is not None and raw_tg_id and raw_tg_id.isdigit():
+                            telegram_user_id = int(raw_tg_id)
+                            alert_msg = "⚠️ <b>CRITICAL ALERT</b> ⚠️\n\nYour Telegram session was disconnected or revoked! The bot can no longer read incoming payments.\n\nPlease use /start to reconnect your account immediately."
+                            try:
+                                await bot.send_message(
+                                    chat_id=telegram_user_id, text=alert_msg, parse_mode="HTML"
+                                )
+                            except Exception as e:
+                                logger.error(
+                                    f"Failed to notify merchant {merchant_id} of disconnect: {e}"
+                                )
 
-                    # Notify admins
-                    admin_msg = f"🚨 <b>Merchant Disconnected</b>\n\nMerchant ID: <code>{merchant.id}</code>\nPhone: <code>{merchant.phone_number}</code>\n\nThe userbot session was terminated. They have been automatically marked as disconnected."
-                    for admin_id in admin_ids:
-                        try:
-                            await bot.send_message(
-                                chat_id=admin_id, text=admin_msg, parse_mode="HTML"
-                            )
-                        except Exception as e:
-                            pass
+                        # Notify admins
+                        if bot is not None:
+                            admin_msg = f"🚨 <b>Merchant Disconnected</b>\n\nMerchant ID: <code>{merchant.id}</code>\nPhone: <code>{merchant.phone_number}</code>\n\nThe userbot session was terminated. They have been automatically marked as disconnected."
+                            for admin_id in admin_ids:
+                                try:
+                                    await bot.send_message(
+                                        chat_id=admin_id, text=admin_msg, parse_mode="HTML"
+                                    )
+                                except Exception as e:
+                                    logger.warning(
+                                        f"Failed to notify admin {admin_id} of disconnect: {e}"
+                                    )
 
-                # Stop the client on our end
-                await self.stop_client(merchant_id)
-            except Exception as e:
-                # Other exceptions (like network errors) shouldn't cause a forced disconnect
-                logger.error(f"Error during health check for {merchant_id}: {e}")
-
-        db.close()
+                    # Stop the client on our end
+                    await self.stop_client(merchant_id)
+                except Exception as e:
+                    # Other exceptions (like network errors) shouldn't cause a forced disconnect
+                    logger.error(f"Error during health check for {merchant_id}: {e}")
+        finally:
+            db.close()

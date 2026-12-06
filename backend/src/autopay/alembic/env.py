@@ -20,6 +20,7 @@ from dotenv import load_dotenv
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(__file__))))
 load_dotenv()
 
+import autopay.models.payment  # noqa: F401
 from autopay.models.base import Base
 
 target_metadata = Base.metadata

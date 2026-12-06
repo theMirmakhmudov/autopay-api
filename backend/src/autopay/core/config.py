@@ -18,6 +18,7 @@ class Settings(BaseSettings):
     # Security — Fernet key for encrypting session strings at rest
     # Generate with: python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
     ENCRYPTION_KEY: str = ""
+    ALLOW_PRIVATE_WEBHOOKS: bool = False
 
     model_config = SettingsConfigDict(env_file=".env", case_sensitive=True, extra="ignore")
 

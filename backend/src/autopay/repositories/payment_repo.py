@@ -1,10 +1,16 @@
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Optional
 
 from sqlalchemy.orm import Session
 from sqlalchemy.sql import text
 
-from autopay.models.payment import Merchant, PaymentIntent, ProcessedPayment, UnparsedMessage
+from autopay.models.payment import (
+    Merchant,
+    PaymentIntent,
+    ProcessedPayment,
+    UnparsedMessage,
+    utcnow,
+)
 
 
 class PaymentRepository:
@@ -17,6 +23,15 @@ class PaymentRepository:
 
     def get_merchant_by_id(self, merchant_id: str) -> Optional[Merchant]:
         return self.db.query(Merchant).filter(Merchant.id == merchant_id).first()
+
+    def lock_merchant(self, merchant_id: str) -> Optional[Merchant]:
+        """Acquire a row lock on the merchant to serialize concurrent intent creation."""
+        return (
+            self.db.query(Merchant)
+            .filter(Merchant.id == merchant_id)
+            .with_for_update()
+            .first()
+        )
 
     def update_merchant_webhook(self, merchant_id: str, webhook_url: str):
         """Fix #11: Allow merchants to update their webhook URL."""
@@ -59,7 +74,7 @@ class PaymentRepository:
         """
         Fix #1: Integer tiyin comparison — no float precision bugs possible.
         """
-        now = datetime.now(timezone.utc)
+        now = utcnow()
         return (
             self.db.query(PaymentIntent)
             .filter(
@@ -71,28 +86,34 @@ class PaymentRepository:
             .first()
         )
 
-    def get_max_expected_amount_for_base(
-        self, merchant_id: str, base_amount_tiyins: int
-    ) -> Optional[int]:
-        """
-        Fix #5: Returns max expected tiyin value for collision detection.
-        """
-        now = datetime.now(timezone.utc)
-        active_intents = (
-            self.db.query(PaymentIntent)
+    def get_active_expected_amounts_in_range(
+        self, merchant_id: str, min_tiyins: int, max_tiyins: int
+    ) -> set[int]:
+        """Return active PENDING expected amounts in [min_tiyins, max_tiyins] for slot allocation."""
+        now = utcnow()
+        rows = (
+            self.db.query(PaymentIntent.expected_amount_tiyins)
             .filter(
                 PaymentIntent.merchant_id == merchant_id,
-                PaymentIntent.base_amount_tiyins == base_amount_tiyins,
                 PaymentIntent.status == "PENDING",
                 PaymentIntent.expires_at > now,
+                PaymentIntent.expected_amount_tiyins >= min_tiyins,
+                PaymentIntent.expected_amount_tiyins <= max_tiyins,
             )
             .all()
         )
+        return {int(row[0]) for row in rows}
 
-        if not active_intents:
-            return None
-
-        return max(int(intent.expected_amount_tiyins) for intent in active_intents)
+    def _notify_status(self, intent_id: str, status: str) -> None:
+        """Send a parameterized PostgreSQL NOTIFY event for WebSocket subscribers."""
+        try:
+            self.db.execute(
+                text("SELECT pg_notify('payment_updates', :payload)"),
+                {"payload": f"{intent_id}:{status}"},
+            )
+            self.db.commit()
+        except Exception:
+            self.db.rollback()  # SQLite fallback during transition/testing
 
     def mark_intent_paid(self, intent: PaymentIntent, payment_id: int):
         intent.status = "PAID"  # type: ignore
@@ -100,17 +121,21 @@ class PaymentRepository:
         self.db.commit()
 
         # Fire PostgreSQL NOTIFY for real-time WebSocket clients
-        try:
-            self.db.execute(text(f"NOTIFY payment_updates, '{intent.id}'"))
-            self.db.commit()
-        except Exception:
-            pass  # SQLite fallback during transition/testing
+        self._notify_status(str(intent.id), "PAID")
 
         self.db.refresh(intent)
 
+    def cancel_intent(self, intent: PaymentIntent) -> PaymentIntent:
+        """Mark a pending intent as CANCELLED and notify WebSocket subscribers."""
+        intent.status = "CANCELLED"  # type: ignore
+        self.db.commit()
+        self._notify_status(str(intent.id), "CANCELLED")
+        self.db.refresh(intent)
+        return intent
+
     def expire_old_intents(self) -> int:
         """Fix #3/#8: Bulk expire — called by the cleanup worker. Returns count."""
-        now = datetime.now(timezone.utc)
+        now = utcnow()
         expired = (
             self.db.query(PaymentIntent)
             .filter(PaymentIntent.status == "PENDING", PaymentIntent.expires_at <= now)
@@ -118,8 +143,9 @@ class PaymentRepository:
         )
         for intent in expired:
             intent.status = "EXPIRED"  # type: ignore
-            intent.paid_amount_tiyins = 0  # type: ignore
         self.db.commit()
+        for intent in expired:
+            self._notify_status(str(intent.id), "EXPIRED")
         return len(expired)
 
     # --- Webhook Processing ---

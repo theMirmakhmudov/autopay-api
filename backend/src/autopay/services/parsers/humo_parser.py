@@ -10,7 +10,7 @@ class HumoParser(BaseParser):
     """
 
     # Pre-compile regex patterns for performance and better maintainability
-    _ACTION_PATTERN = re.compile(r"to'ldirish", re.IGNORECASE)
+    _ACTION_PATTERN = re.compile(r"to['’‘`]ldirish|пополнение", re.IGNORECASE)
     _AMOUNT_PATTERN = re.compile(r"➕\s*([\d\s.,]+)\s*UZS", re.IGNORECASE)
     _CARD_PATTERN = re.compile(r"💳\s*([A-Za-z]+)?\s*\*(\d{4})", re.IGNORECASE)
 

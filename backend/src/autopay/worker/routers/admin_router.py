@@ -1,3 +1,6 @@
+import logging
+from typing import Any
+
 from aiogram import F, Router
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
@@ -5,6 +8,7 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
     CallbackQuery,
     InlineKeyboardButton,
+    InlineKeyboardMarkup,
     InputRichMessage,
     Message,
     RichBlockDetails,
@@ -14,14 +18,21 @@ from aiogram.types import (
     RichBlockTableCell,
     RichTextBold,
 )
-from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from autopay.core.database import SessionLocal
 from autopay.services.merchant_service import MerchantService
 from autopay.services.payment_service import PaymentService
 from autopay.worker.routers.utils import e, get_admin_keyboard, is_admin, rich_e
 
+logger = logging.getLogger(__name__)
+
 router = Router()
+
+
+def _back_markup(text: str = "🔙 Back") -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text=text, callback_data="admin_back")]]
+    )
 
 class AdminFlow(StatesGroup):
     AWAITING_NEW_MERCHANT_ID = State()
@@ -65,13 +76,7 @@ async def send_stats(target: (Message | CallbackQuery)):
 | {e("memo", "📝")} Intents | {paid_intents} | {total_intents} |
 | {e("money", "💰")} Payments | | {total_payments} |
 """
-    markup = (
-        InlineKeyboardBuilder()
-        .row(InlineKeyboardButton(text="🔙 Back", callback_data="admin_back"))
-        .as_markup()
-        if isinstance(target, CallbackQuery)
-        else None
-    )
+    markup = _back_markup() if isinstance(target, CallbackQuery) else None
     if isinstance(target, CallbackQuery):
         await target.message.edit_text(  # type: ignore
             rich_message=InputRichMessage(  # type: ignore
@@ -97,7 +102,9 @@ async def send_merchants(target: (Message | CallbackQuery)):
     finally:
         db.close()
 
-    blocks = [RichBlockSectionHeading(size=1, text=[rich_e("group", "👥"), " Registered Merchants"])]
+    blocks: list[Any] = [
+        RichBlockSectionHeading(size=1, text=[rich_e("group", "👥"), " Registered Merchants"])
+    ]
 
     if not merchants:
         blocks.append(RichBlockParagraph(text="*No merchants found.*"))
@@ -130,13 +137,7 @@ async def send_merchants(target: (Message | CallbackQuery)):
             )
         )
 
-    markup = (
-        InlineKeyboardBuilder()
-        .row(InlineKeyboardButton(text="🔙 Back", callback_data="admin_back"))
-        .as_markup()
-        if isinstance(target, CallbackQuery)
-        else None
-    )
+    markup = _back_markup() if isinstance(target, CallbackQuery) else None
 
     msg = InputRichMessage(blocks=blocks)
     if isinstance(target, CallbackQuery):
@@ -149,7 +150,9 @@ async def send_merchants(target: (Message | CallbackQuery)):
 async def cmd_ban(message: Message):
     if not is_admin(message.from_user.id):  # type: ignore
         return
-    parts = message.text.split(" ", 1)  # type: ignore
+    if not message.text:
+        return
+    parts = message.text.split(" ", 1)
     if len(parts) < 2:
         await message.answer_rich(
             rich_message=InputRichMessage(markdown="Please provide merchant ID.")
@@ -185,18 +188,28 @@ async def cmd_ban(message: Message):
 
 @router.callback_query(F.data == "admin_stats")
 async def cb_stats(query: CallbackQuery):
+    if not is_admin(query.from_user.id):
+        await query.answer("Access denied", show_alert=True)
+        return
+    await query.answer()
     await send_stats(query)
 
 
 @router.callback_query(F.data == "admin_merchants")
 async def cb_merchants(query: CallbackQuery):
+    if not is_admin(query.from_user.id):
+        await query.answer("Access denied", show_alert=True)
+        return
+    await query.answer()
     await send_merchants(query)
 
 
 @router.callback_query(F.data == "admin_revenue")
 async def cb_revenue(query: CallbackQuery):
     if not is_admin(query.from_user.id):
+        await query.answer("Access denied", show_alert=True)
         return
+    await query.answer()
     _, payment_service, db = get_services()
     try:
         revenue_tiyins = payment_service.get_revenue_tiyins()
@@ -211,24 +224,21 @@ async def cb_revenue(query: CallbackQuery):
 | Total Volume | **{total_revenue:,.0f}** UZS |
 
 *(Sum of all successfully paid intents)*"""
-    markup = (
-        InlineKeyboardBuilder()
-        .row(InlineKeyboardButton(text="🔙 Back", callback_data="admin_back"))
-        .as_markup()
-    )
     await query.message.edit_text(  # type: ignore
         rich_message=InputRichMessage(
             # type: ignore
             markdown=text
         ),
-        reply_markup=markup,
+        reply_markup=_back_markup(),
     )
 
 
 @router.callback_query(F.data == "admin_recent")
 async def cb_recent(query: CallbackQuery):
     if not is_admin(query.from_user.id):
+        await query.answer("Access denied", show_alert=True)
         return
+    await query.answer()
     _, payment_service, db = get_services()
     try:
         recent = payment_service.get_recent_transactions(limit=5)
@@ -244,26 +254,23 @@ async def cb_recent(query: CallbackQuery):
         for r in recent:
             amount = r.amount_tiyins / 100
             source_emoji = "💳" if r.source in ("PAYME", "CLICK") else e("bank", "🏦")
-            text += f"""| `#{r.id[:6]}` | {source_emoji} {r.source} | **{amount:,.0f}** | `{r.date_received.strftime("%Y-%m-%d %H:%M")}` | {e("check", "✅")} **{r.status}** |
+            text += f"""| `#{str(r.id)[:6]}` | {source_emoji} {r.source} | **{amount:,.0f}** | `{r.date_received.strftime("%Y-%m-%d %H:%M")}` | {e("check", "✅")} **{r.status}** |
 """
-    markup = (
-        InlineKeyboardBuilder()
-        .row(InlineKeyboardButton(text="🔙 Back", callback_data="admin_back"))
-        .as_markup()
-    )
     await query.message.edit_text(  # type: ignore
         rich_message=InputRichMessage(
             # type: ignore
             markdown=text
         ),
-        reply_markup=markup,
+        reply_markup=_back_markup(),
     )
 
 
 @router.callback_query(F.data == "admin_errors")
 async def cb_errors(query: CallbackQuery):
     if not is_admin(query.from_user.id):
+        await query.answer("Access denied", show_alert=True)
         return
+    await query.answer()
     _, payment_service, db = get_services()
     try:
         errors = payment_service.get_recent_unparsed_errors(limit=5)
@@ -281,30 +288,22 @@ async def cb_errors(query: CallbackQuery):
             text += f"""| {er.error_reason} | {er.date_received.strftime("%Y-%m-%d %H:%M")} | `{er.raw_text[:50]}...` |
 """
         text += "~"
-    markup = (
-        InlineKeyboardBuilder()
-        .row(InlineKeyboardButton(text="🔙 Back", callback_data="admin_back"))
-        .as_markup()
-    )
     await query.message.edit_text(  # type: ignore
         rich_message=InputRichMessage(
             # type: ignore
             markdown=text
         ),
-        reply_markup=markup,
+        reply_markup=_back_markup(),
     )
 
 
 @router.callback_query(F.data == "admin_broadcast")
 async def cb_broadcast(query: CallbackQuery, state: FSMContext):
     if not is_admin(query.from_user.id):
+        await query.answer("Access denied", show_alert=True)
         return
+    await query.answer()
     await state.set_state(AdminFlow.AWAITING_BROADCAST)
-    markup = (
-        InlineKeyboardBuilder()
-        .row(InlineKeyboardButton(text="🔙 Cancel", callback_data="admin_back"))
-        .as_markup()
-    )
     await query.message.edit_text(  # type: ignore
         rich_message=InputRichMessage(
             # type: ignore
@@ -312,7 +311,7 @@ async def cb_broadcast(query: CallbackQuery, state: FSMContext):
 
 Send the message you want to broadcast."""
         ),
-        reply_markup=markup,
+        reply_markup=_back_markup("🔙 Cancel"),
     )
 
 
@@ -320,7 +319,14 @@ Send the message you want to broadcast."""
 async def process_broadcast(message: Message, state: FSMContext):
     if not is_admin(message.from_user.id):  # type: ignore
         return
-    text = message.text.strip()  # type: ignore
+    if not message.text:
+        await message.answer_rich(
+            rich_message=InputRichMessage(
+                markdown=f"{e('memo', '📝')} **Iltimos, matnli xabar yuboring!**"
+            )
+        )
+        return
+    text = message.text.strip()
     if not text:
         await message.answer_rich(
             rich_message=InputRichMessage(markdown=f"{e('memo', '📝')} **Xabar bo'sh!**")
@@ -340,19 +346,25 @@ async def process_broadcast(message: Message, state: FSMContext):
 
     success = 0
     import autopay.worker.aiogram_bot as main_bot
-    for m in merchants:
-        if m.name.startswith("Merchant_"):
-            m_id = int(m.name.split("_")[1])
-            try:
-                await main_bot.bot.send_rich_message(
-                    m_id,
-                    f"""{e("megaphone", "📢")} **Announcement from Admin**
 
-{text}""",
-                )
+    if main_bot.bot is not None:
+        broadcast_msg = InputRichMessage(
+            markdown=f"""{e("megaphone", "📢")} **Announcement from Admin**
+
+{text}"""
+        )
+        for m in merchants:
+            raw_tg_id = m.telegram_id
+            if not raw_tg_id and m.name.startswith("Merchant_"):
+                raw_tg_id = m.name.split("_", 1)[1]
+            if not raw_tg_id or not raw_tg_id.isdigit():
+                continue
+            m_id = int(raw_tg_id)
+            try:
+                await main_bot.bot.send_rich_message(m_id, broadcast_msg)
                 success += 1
-            except Exception:
-                pass
+            except Exception as ex:
+                logger.warning(f"Failed to broadcast to merchant {m_id}: {ex}")
     await state.clear()
     await message.answer_rich(
         rich_message=InputRichMessage(
@@ -364,8 +376,14 @@ async def process_broadcast(message: Message, state: FSMContext):
 @router.callback_query(F.data.startswith("admin_payments_"))
 async def cb_payments(query: CallbackQuery):
     if not is_admin(query.from_user.id):
+        await query.answer("Access denied", show_alert=True)
         return
-    page = int(query.data.split("_")[2])  # type: ignore
+    raw_page = (query.data or "").split("_")[-1]
+    if not raw_page.isdigit():
+        await query.answer("Invalid page", show_alert=True)
+        return
+    await query.answer()
+    page = int(raw_page)
     per_page = 5
     offset = page * per_page
 
@@ -384,37 +402,34 @@ async def cb_payments(query: CallbackQuery):
         for p, m in payments:
             amt = p.amount_tiyins / 100
             source_emoji = "💳" if p.source in ("PAYME", "CLICK") else e("bank", "🏦")
-            text += f"""| `#{p.id[:6]}` | {source_emoji} {p.source} | `{m.phone_number or "Unknown"}` | **{amt:,.0f}** | `{p.date_received.strftime("%Y-%m-%d %H:%M:%S")}` | {e("check", "✅")} **{p.status}** |
+            text += f"""| `#{str(p.id)[:6]}` | {source_emoji} {p.source} | `{m.phone_number or "Unknown"}` | **{amt:,.0f}** | `{p.date_received.strftime("%Y-%m-%d %H:%M:%S")}` | {e("check", "✅")} **{p.status}** |
 """
         text += f"\n*Total records: {total_count}*"
-    builder = InlineKeyboardBuilder()
-    nav = []
+    rows: list[list[InlineKeyboardButton]] = []
+    nav: list[InlineKeyboardButton] = []
     if page > 0:
         nav.append(InlineKeyboardButton(text="Prev", callback_data=f"admin_payments_{page - 1}"))
     if offset + per_page < total_count:
         nav.append(InlineKeyboardButton(text="Next", callback_data=f"admin_payments_{page + 1}"))
     if nav:
-        builder.row(*nav)
-    builder.row(InlineKeyboardButton(text="🔙 Back", callback_data="admin_back"))
+        rows.append(nav)
+    rows.append([InlineKeyboardButton(text="🔙 Back", callback_data="admin_back")])
     await query.message.edit_text(  # type: ignore
         rich_message=InputRichMessage(
             # type: ignore
             markdown=text
         ),
-        reply_markup=builder.as_markup(),
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
     )
 
 
 @router.callback_query(F.data == "admin_add_merchant")
 async def cb_add_merchant(query: CallbackQuery, state: FSMContext):
     if not is_admin(query.from_user.id):
+        await query.answer("Access denied", show_alert=True)
         return
+    await query.answer()
     await state.set_state(AdminFlow.AWAITING_NEW_MERCHANT_ID)
-    markup = (
-        InlineKeyboardBuilder()
-        .row(InlineKeyboardButton(text="🔙 Cancel", callback_data="admin_back"))
-        .as_markup()
-    )
     await query.message.edit_text(  # type: ignore
         rich_message=InputRichMessage(
             # type: ignore
@@ -422,7 +437,7 @@ async def cb_add_merchant(query: CallbackQuery, state: FSMContext):
 
 Please reply with the Telegram User ID of the new merchant."""
         ),
-        reply_markup=markup,
+        reply_markup=_back_markup("🔙 Cancel"),
     )
 
 
@@ -430,7 +445,14 @@ Please reply with the Telegram User ID of the new merchant."""
 async def process_new_merchant(message: Message, state: FSMContext):
     if not is_admin(message.from_user.id):  # type: ignore
         return
-    text = message.text.strip()  # type: ignore
+    if not message.text:
+        await message.answer_rich(
+            rich_message=InputRichMessage(
+                markdown=f"{e('numbers', '🔢')} **Noto'g'ri Telegram ID!**"
+            )
+        )
+        return
+    text = message.text.strip()
     if not text.isdigit():
         await message.answer_rich(
             rich_message=InputRichMessage(
@@ -463,7 +485,9 @@ async def process_new_merchant(message: Message, state: FSMContext):
 @router.callback_query(F.data == "admin_back")
 async def cb_admin_back(query: CallbackQuery, state: FSMContext):
     if not is_admin(query.from_user.id):
+        await query.answer("Access denied", show_alert=True)
         return
+    await query.answer()
     await state.clear()
     await query.message.edit_text(  # type: ignore
         rich_message=InputRichMessage(
@@ -477,6 +501,8 @@ async def cb_admin_back(query: CallbackQuery, state: FSMContext):
 @router.callback_query(F.data == "admin_close")
 async def cb_admin_close(query: CallbackQuery, state: FSMContext):
     if not is_admin(query.from_user.id):
+        await query.answer("Access denied", show_alert=True)
         return
+    await query.answer()
     await state.clear()
     await query.message.delete()  # type: ignore

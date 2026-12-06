@@ -32,25 +32,26 @@ def init_command(args):
     print("\n🚀 Welcome to AutopayBot Initialization!")
     print("-" * 40)
 
-    admin_id = input("1. Enter your Telegram Admin ID (e.g., 123456789): ").strip()
-    if not admin_id:
-        print("Admin ID is required! Aborting.")
+    api_id = input("1. Enter your TELEGRAM_API_ID (from https://my.telegram.org): ").strip()
+    api_hash = input("2. Enter your TELEGRAM_API_HASH: ").strip()
+    bot_token = input("3. Enter your MANAGEMENT_BOT_TOKEN (from @BotFather): ").strip()
+    admin_ids = input("4. Enter your ADMIN_TELEGRAM_IDS (comma-separated, e.g., 123456789): ").strip()
+    if not admin_ids or not bot_token:
+        print("MANAGEMENT_BOT_TOKEN and ADMIN_TELEGRAM_IDS are required! Aborting.")
         return
 
-    generate_key = (
-        input("2. Do you want to automatically generate a secure API_KEY? (Y/n): ").strip().lower()
-    )
+    from cryptography.fernet import Fernet
 
-    if generate_key == "n":
-        api_key = input("   Enter your custom API_KEY: ").strip()
-    else:
-        api_key = secrets.token_hex(32)
-        print(f"   ✅ Generated secure API_KEY: {api_key}")
+    encryption_key = Fernet.generate_key().decode()
+    print("   ✅ Generated secure Fernet ENCRYPTION_KEY.")
 
     env_template = f"""# AvtoPaymentBot Environment Variables
-API_KEY={api_key}
-ADMIN_ID={admin_id}
 DATABASE_URL=sqlite:///./payment_system.db
+TELEGRAM_API_ID={api_id or "0"}
+TELEGRAM_API_HASH={api_hash}
+MANAGEMENT_BOT_TOKEN={bot_token}
+ADMIN_TELEGRAM_IDS={admin_ids}
+ENCRYPTION_KEY={encryption_key}
 SENTRY_DSN=
 """
     with open(".env", "w") as f:
@@ -146,7 +147,8 @@ def deploy_command(args):
 
     from cryptography.fernet import Fernet
 
-    encryption_key = Fernet.generate_key().decode()
+    encryption_key = env_data.get("ENCRYPTION_KEY") or Fernet.generate_key().decode()
+    postgres_password = env_data.get("POSTGRES_PASSWORD") or secrets.token_urlsafe(24)
 
     compose_template = """version: '3.8'
 
@@ -156,7 +158,7 @@ services:
     container_name: autopay_db
     environment:
       POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: password123
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
       POSTGRES_DB: autopay
     volumes:
       - postgres_data:/var/lib/postgresql/data
@@ -167,17 +169,30 @@ services:
       retries: 5
     restart: unless-stopped
 
-  api:
+  migrate:
     image: ghcr.io/themirmakhmudov/autopaybot:main
-    container_name: autopay_api
-    command: sh -c "autopay upgrade && autopay web"
+    container_name: autopay_migrate
+    command: autopay upgrade
     env_file:
       - .env
     environment:
-      - DATABASE_URL=postgresql://postgres:password123@db:5432/autopay
+      - DATABASE_URL=postgresql://postgres:${POSTGRES_PASSWORD}@db:5432/autopay
     depends_on:
       db:
         condition: service_healthy
+    restart: "no"
+
+  api:
+    image: ghcr.io/themirmakhmudov/autopaybot:main
+    container_name: autopay_api
+    command: autopay web
+    env_file:
+      - .env
+    environment:
+      - DATABASE_URL=postgresql://postgres:${POSTGRES_PASSWORD}@db:5432/autopay
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
     restart: unless-stopped
 
   worker:
@@ -187,10 +202,10 @@ services:
     env_file:
       - .env
     environment:
-      - DATABASE_URL=postgresql://postgres:password123@db:5432/autopay
+      - DATABASE_URL=postgresql://postgres:${POSTGRES_PASSWORD}@db:5432/autopay
     depends_on:
-      db:
-        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     restart: unless-stopped
 
   nginx:
@@ -227,10 +242,14 @@ http {
 
         location / {
             proxy_pass http://api:8000;
+            proxy_http_version 1.1;
+            proxy_set_header Upgrade $http_upgrade;
+            proxy_set_header Connection "upgrade";
             proxy_set_header Host $host;
             proxy_set_header X-Real-IP $remote_addr;
             proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
             proxy_set_header X-Forwarded-Proto https;
+            proxy_read_timeout 360s;
         }
     }
 }
@@ -241,6 +260,7 @@ TELEGRAM_API_HASH={api_hash}
 MANAGEMENT_BOT_TOKEN={bot_token}
 ADMIN_TELEGRAM_IDS={admin_id}
 ENCRYPTION_KEY={encryption_key}
+POSTGRES_PASSWORD={postgres_password}
 CLOUDFLARE_TUNNEL_TOKEN={tunnel_token}
 """
 
@@ -280,9 +300,13 @@ def update_command(args):
         return
 
     print("\n🔄 Updating AutopayBot to the latest version...")
-    os.system(
-        "docker compose pull && docker compose up -d && docker compose restart nginx cloudflared"
-    )
+    try:
+        subprocess.run(["docker", "compose", "pull"], check=True)
+        subprocess.run(["docker", "compose", "up", "-d"], check=True)
+        subprocess.run(["docker", "compose", "restart", "nginx", "cloudflared"], check=True)
+    except subprocess.CalledProcessError as ex:
+        print(f"❌ Update failed with exit code {ex.returncode}.")
+        return
     print("✅ Update complete!\n")
 
 

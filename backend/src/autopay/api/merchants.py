@@ -11,8 +11,8 @@ router = APIRouter()
 @router.get(
     "/me",
     response_model=BaseResponse[MerchantView],
-    summary="View my credentials",
-    description="Returns your Merchant ID, API Key, Telegram connection status, and configured webhook URL.",
+    summary="View my profile",
+    description="Returns your Merchant ID, Telegram connection status, card filter, and configured webhook URL.",
 )
 def get_my_credentials(merchant: Merchant = Depends(get_current_merchant)):
     return create_success_response(

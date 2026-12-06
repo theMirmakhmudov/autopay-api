@@ -1,16 +1,15 @@
 from datetime import datetime
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 
 class MerchantView(BaseModel):
     id: str
     name: str
-    api_key: str
     phone_number: str | None
     is_connected: bool
     webhook_url: str | None
+    receiving_card_mask: str | None = None
     created_at: datetime
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)

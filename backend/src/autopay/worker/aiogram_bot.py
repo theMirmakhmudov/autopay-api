@@ -1,4 +1,5 @@
 import logging
+from typing import Optional
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
@@ -12,11 +13,17 @@ logger = logging.getLogger(__name__)
 
 _client_manager = None
 
+
 def set_client_manager(manager):
     global _client_manager
     _client_manager = manager
 
-bot = Bot(token=settings.MANAGEMENT_BOT_TOKEN, default=DefaultBotProperties())
+
+bot: Optional[Bot] = (
+    Bot(token=settings.MANAGEMENT_BOT_TOKEN, default=DefaultBotProperties())
+    if settings.MANAGEMENT_BOT_TOKEN
+    else None
+)
 dp = Dispatcher()
 
 dp.include_router(admin_router)
@@ -24,6 +31,8 @@ dp.include_router(merchant_router)
 
 
 async def set_menus():
+    if bot is None:
+        return
     user_cmds = [
         BotCommand(command="start", description="Start the bot and link account"),
         BotCommand(command="credentials", description="View your Merchant ID and Secrets"),

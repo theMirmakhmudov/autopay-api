@@ -87,7 +87,36 @@ def test_base_parser_extract_amount():
     assert parser.extract_amount("35 000,00") == 3500000
     assert parser.extract_amount("500,000") == 50000000
     assert parser.extract_amount("35000") == 3500000
+    assert parser.extract_amount("35.000") == 3500000
+    assert parser.extract_amount("1.000.000") == 100000000
+    assert parser.extract_amount(",5") == 500
     assert parser.extract_amount("invalid") == 0
+
+
+def test_humo_parser_unicode_and_russian():
+    parser = HumoParser()
+    res_uz = parser.parse("🎉 To‘ldirish\n➕ 15.000,00 UZS\n💳 HUMO *4183")
+    assert res_uz is not None
+    assert res_uz["amount_tiyins"] == 1500000
+
+    res_ru = parser.parse("🎉 Пополнение\n➕ 20 000,00 UZS\n💳 HUMO *4183")
+    assert res_ru is not None
+    assert res_ru["amount_tiyins"] == 2000000
+
+    real_sample = (
+        "🎉 To'ldirish\n"
+        "➕ 9.031,00 UZS\n"
+        "⚠️ Komissiya: 0,00 UZS\n"
+        "📍 CLICK P2P U2H ER>TAS\n"
+        "💳 VISA *4183\n"
+        "🕓 20:35 29.11.2026\n"
+        "💰 608.644,90 UZS"
+    )
+    res_real = parser.parse(real_sample)
+    assert res_real is not None
+    assert res_real["amount_tiyins"] == 903100
+    assert res_real["card_type"] == "VISA"
+    assert res_real["receiver_card_info"] == "*4183"
 
 
 def test_base_parser_not_implemented():

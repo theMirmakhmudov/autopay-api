@@ -1,6 +1,7 @@
 import asyncio
+import logging
+from typing import Optional
 
-import asyncpg
 from fastapi import (
     APIRouter,
     Depends,
@@ -9,13 +10,14 @@ from fastapi import (
     Request,
     WebSocket,
     WebSocketDisconnect,
+    status,
 )
 from sqlalchemy.orm import Session
 
-from autopay.core.config import settings
 from autopay.core.database import get_db
 from autopay.core.rate_limit import limiter
-from autopay.core.security import get_current_merchant
+from autopay.core.security import get_current_merchant, get_current_merchant_ws
+from autopay.core.ws_hub import payment_ws_hub
 from autopay.models.payment import Merchant
 from autopay.repositories.payment_repo import PaymentRepository
 from autopay.schemas.base import BaseResponse, create_error_response, create_success_response
@@ -24,7 +26,14 @@ from autopay.schemas.payload import (
     CreatePaymentResponse,
     PaymentStatusResponse,
 )
-from autopay.services.payment_service import PaymentService
+from autopay.services.payment_service import (
+    CollisionCapExceededError,
+    PaymentNotFoundError,
+    PaymentNotPendingError,
+    PaymentService,
+)
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
@@ -43,7 +52,13 @@ def create_payment(
     merchant: Merchant = Depends(get_current_merchant),
 ):
     service = PaymentService(db)
-    response = service.create_payment_intent(merchant.id, payload)
+    try:
+        response = service.create_payment_intent(merchant.id, payload)
+    except CollisionCapExceededError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=str(exc),
+        ) from exc
     return create_success_response(data=response, message="Payment created")
 
 
@@ -60,20 +75,13 @@ def check_status(
     db: Session = Depends(get_db),
     merchant: Merchant = Depends(get_current_merchant),
 ):
-    repo = PaymentRepository(db)
-    payment = repo.get_intent(payment_id, merchant.id)
-    if not payment:
-        raise HTTPException(status_code=404, detail="Payment not found")
+    service = PaymentService(db)
+    try:
+        status_resp = service.get_payment_status(merchant.id, payment_id)
+    except PaymentNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-    return create_success_response(
-        data=PaymentStatusResponse(
-            payment_id=payment.id,
-            status=payment.status,
-            expected_amount=payment.expected_amount,
-            expires_at=payment.expires_at,
-        ),
-        message="Status fetched",
-    )
+    return create_success_response(data=status_resp, message="Status fetched")
 
 
 @router.post(
@@ -89,44 +97,50 @@ def cancel_payment(
     db: Session = Depends(get_db),
     merchant: Merchant = Depends(get_current_merchant),
 ):
-    repo = PaymentRepository(db)
-    payment = repo.get_intent(payment_id, merchant.id)
-    if not payment:
-        raise HTTPException(status_code=404, detail="Payment not found")
-    if payment.status != "PENDING":
-        return create_error_response(
-            message=f"Cannot cancel a payment with status '{payment.status}'"
-        )
+    service = PaymentService(db)
+    try:
+        payment = service.cancel_payment_intent(merchant.id, payment_id)
+    except PaymentNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PaymentNotPendingError as exc:
+        return create_error_response(message=str(exc))
 
-    payment.status = "CANCELLED"
-    db.commit()
+    payment_ws_hub.publish(str(payment.id), "CANCELLED")
     return create_success_response(
         data={"payment_id": payment_id, "status": "CANCELLED"}, message="Payment cancelled"
     )
 
 
 @router.websocket("/ws/{payment_id}")
-async def websocket_payment_status(websocket: WebSocket, payment_id: str):
+async def websocket_payment_status(
+    websocket: WebSocket,
+    payment_id: str,
+    db: Session = Depends(get_db),
+    merchant: Optional[Merchant] = Depends(get_current_merchant_ws),
+):
     """
-    Real-time WebSocket endpoint that listens to PostgreSQL NOTIFY
-    and instantly pushes the PAID status to the frontend.
+    Real-time WebSocket endpoint that checks initial status and subscribes to
+    payment status updates over a shared PostgreSQL LISTEN/NOTIFY hub.
     """
+    if merchant is None:
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+        return
+
+    intent = PaymentRepository(db).get_intent(payment_id, merchant.id)
+    if not intent:
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+        return
+
     await websocket.accept()
 
-    conn = None
+    if intent.status != "PENDING":
+        await websocket.send_json({"payment_id": payment_id, "status": intent.status})
+        await websocket.close()
+        return
+
+    queue = await payment_ws_hub.subscribe(payment_id)
     try:
-        # Use asyncpg for true async LISTEN/NOTIFY without blocking the event loop
-        conn = await asyncpg.connect(settings.DATABASE_URL)
-        queue = asyncio.Queue()
-
-        def handle_notify(connection, pid, channel, payload):
-            if payload == payment_id:
-                queue.put_nowait(payload)
-
-        await conn.add_listener("payment_updates", handle_notify)
-
         while True:
-            # Race receiving a websocket message (to detect disconnects) vs receiving a postgres notification
             ws_task = asyncio.create_task(websocket.receive_text())
             q_task = asyncio.create_task(queue.get())
 
@@ -136,24 +150,25 @@ async def websocket_payment_status(websocket: WebSocket, payment_id: str):
 
             for task in pending:
                 task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    pass
 
             if q_task in done:
-                # Payment was marked PAID in the database!
-                await websocket.send_json({"payment_id": payment_id, "status": "PAID"})
+                new_status = q_task.result()
+                await websocket.send_json({"payment_id": payment_id, "status": new_status})
+                await websocket.close()
                 break
 
             if ws_task in done:
-                # If client disconnected, this raises WebSocketDisconnect
                 ws_task.result()
 
     except WebSocketDisconnect:
         pass
     except Exception as e:
-        print(f"WebSocket Error: {e}")
+        logger.error(f"WebSocket error for payment {payment_id}: {e}")
     finally:
-        if conn:
-            try:
-                await conn.remove_listener("payment_updates", handle_notify)
-                await conn.close()
-            except Exception:
-                pass
+        payment_ws_hub.unsubscribe(payment_id, queue)

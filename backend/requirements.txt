@@ -8,12 +8,9 @@ cryptography
 psycopg2-binary
 asyncpg
 websockets
-pytest
-pytest-asyncio
 httpx
 slowapi
 python-dotenv
 alembic
 sentry-sdk
-ruff
-mypy
+aiogram>=3.30.0

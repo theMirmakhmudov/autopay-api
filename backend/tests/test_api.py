@@ -100,10 +100,42 @@ def test_cancel_payment_not_pending(client, test_merchant):
     assert resp3.json()["success"] is False
 
 
-def test_websocket_payment_status_disconnect(client):
-    # Instead of full mock asserting, just ensure it handles disconnect gracefully
-    with client.websocket_connect("/api/v1/payments/ws/12345") as websocket:
+def test_websocket_payment_status_disconnect(client, test_merchant):
+    resp = client.post("/api/v1/payments/", json={"base_amount": 35000})
+    payment_id = resp.json()["data"]["payment_id"]
+
+    with client.websocket_connect(
+        f"/api/v1/payments/ws/{payment_id}?api_key={test_merchant.raw_api_key}"
+    ) as websocket:
         websocket.close()
+
+
+def test_websocket_requires_auth_and_handles_status(client, test_merchant):
+    import pytest
+    from starlette.websockets import WebSocketDisconnect
+
+    resp = client.post("/api/v1/payments/", json={"base_amount": 40000})
+    payment_id = resp.json()["data"]["payment_id"]
+
+    # Missing API key is rejected with 1008
+    with pytest.raises(WebSocketDisconnect) as exc:
+        with client.websocket_connect(f"/api/v1/payments/ws/{payment_id}"):
+            pass
+    assert exc.value.code == 1008
+
+    # Live cancellation pushes update over shared hub
+    with client.websocket_connect(
+        f"/api/v1/payments/ws/{payment_id}?api_key={test_merchant.raw_api_key}"
+    ) as websocket:
+        cancel_resp = client.post(f"/api/v1/payments/cancel?payment_id={payment_id}")
+        assert cancel_resp.status_code == 200
+        assert websocket.receive_json() == {"payment_id": payment_id, "status": "CANCELLED"}
+
+    # Connecting to an already terminal intent returns status immediately
+    with client.websocket_connect(
+        f"/api/v1/payments/ws/{payment_id}?api_key={test_merchant.raw_api_key}"
+    ) as websocket:
+        assert websocket.receive_json() == {"payment_id": payment_id, "status": "CANCELLED"}
 
 
 def test_webhook_merchant_mismatch(client, test_merchant):
@@ -154,3 +186,59 @@ def test_root_health_check(client):
     resp = client.get("/", follow_redirects=False)
     assert resp.status_code == 200
     assert resp.json()["status"] == "ok"
+
+
+def test_get_my_credentials(client, test_merchant):
+    resp = client.get("/api/v1/merchants/me")
+    assert resp.status_code == 200
+    data = resp.json()["data"]
+    assert data["id"] == test_merchant.id
+    assert data["name"] == test_merchant.name
+    assert "api_key" not in data
+
+
+def test_create_payment_rejects_non_positive_amount(client):
+    resp_zero = client.post("/api/v1/payments/", json={"base_amount": 0})
+    assert resp_zero.status_code == 422
+    resp_neg = client.post("/api/v1/payments/", json={"base_amount": -1000})
+    assert resp_neg.status_code == 422
+
+
+def test_webhook_matched_triggers_outbound_webhook(client, db_session, test_merchant, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    test_merchant.webhook_url = "https://merchant.example.com/hook"
+    test_merchant.webhook_secret = "secret_key"
+    db_session.commit()
+
+    mock_fire = AsyncMock()
+    monkeypatch.setattr("autopay.api.webhooks.fire_webhook_with_retry", mock_fire)
+
+    resp_create = client.post("/api/v1/payments/", json={"base_amount": 35000})
+    payment_id = resp_create.json()["data"]["payment_id"]
+
+    payload = {
+        "message_id": 55555,
+        "chat_username": "humocardbot",
+        "raw_text": "🎉 To'ldirish\n➕ 35.000,00 UZS\n💳 HUMO *4183",
+        "date_received": "2026-06-03T10:05:00Z",
+    }
+    resp_wh = client.post(f"/api/v1/webhooks/telegram?merchant_id={test_merchant.id}", json=payload)
+    assert resp_wh.status_code == 200
+    assert resp_wh.json()["data"]["matched"] is True
+
+    mock_fire.assert_awaited_once()
+    call_args = mock_fire.await_args.args
+    assert call_args[0] == "https://merchant.example.com/hook"
+    assert call_args[2] == payment_id
+    assert call_args[3] == 3500000
+    assert call_args[4] == "secret_key"
+
+
+def test_create_payment_returns_429_when_cap_exceeded(client):
+    for _ in range(51):
+        resp = client.post("/api/v1/payments/", json={"base_amount": 35000})
+        assert resp.status_code == 200
+
+    resp_capped = client.post("/api/v1/payments/", json={"base_amount": 35000})
+    assert resp_capped.status_code == 429

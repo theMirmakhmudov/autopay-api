@@ -17,7 +17,11 @@ class TelegramWebhookPayload(BaseModel):
 
 class CreatePaymentRequest(BaseModel):
     base_amount: float = Field(
-        ..., description="Amount in UZS", json_schema_extra={"example": 35000}
+        ...,
+        gt=0,
+        allow_inf_nan=False,
+        description="Amount in UZS (must be greater than 0)",
+        json_schema_extra={"example": 35000},
     )
 
 
@@ -29,7 +33,7 @@ class CreatePaymentResponse(BaseModel):
         ..., description="True if someone else is paying the same amount right now"
     )
     force_wait: bool = Field(
-        False, description="True if dynamic offset > 10 UZS — tell user to wait"
+        False, description="True if dynamic offset > 50 UZS — tell user to wait"
     )
     expected_amount: float = Field(..., description="The exact amount the user MUST transfer")
     expires_at: datetime

@@ -1,4 +1,5 @@
 import logging
+import time
 
 from aiogram import Router
 from aiogram.filters import Command, CommandStart
@@ -12,6 +13,7 @@ from telethon.sessions import StringSession
 from autopay.core.config import settings
 from autopay.core.database import SessionLocal
 from autopay.core.encryption import encrypt_session
+from autopay.core.security import validate_webhook_url
 from autopay.services.merchant_service import MerchantService
 from autopay.worker.routers.utils import e, get_admin_keyboard, is_admin
 
@@ -20,16 +22,34 @@ logger = logging.getLogger(__name__)
 router = Router()
 
 # We will share this dictionary with the main module or keep it here
-user_states = {}
+user_states: dict[int, dict] = {}
+AUTH_STATE_TTL_SECONDS = 600
+
 
 class AuthFlow(StatesGroup):
     AWAITING_PHONE = State()
     AWAITING_CODE = State()
     AWAITING_2FA = State()
 
+
 def get_services():
     db = SessionLocal()
     return MerchantService(db), db
+
+
+async def _prune_stale_user_states():
+    now = time.monotonic()
+    stale_ids = [
+        uid
+        for uid, data in list(user_states.items())
+        if now - data.get("created_at", now) > AUTH_STATE_TTL_SECONDS
+    ]
+    for uid in stale_ids:
+        data = user_states.pop(uid, {})
+        tc = data.get("temp_client")
+        if tc and tc.is_connected():
+            await tc.disconnect()
+
 
 async def _cleanup_state(user_id: int, state: FSMContext):
     await state.clear()
@@ -106,13 +126,15 @@ Iltimos, /start orqali ulaning."""
 
 @router.message(Command("setcard"))
 async def cmd_setcard(message: Message):
-    parts = message.text.split(" ", 1)  # type: ignore
+    if not message.text:
+        return
+    parts = message.text.split(" ", 1)
     if len(parts) < 2:
         await message.answer_rich(rich_message=InputRichMessage(markdown="Usage: /setcard *4183"))
         return
     mask = parts[1].strip()
     mask_digits = mask.replace("*", "").strip()
-    if not mask_digits.isdigit() or len(mask_digits) < 4:
+    if not mask_digits.isdigit() or len(mask_digits) != 4:
         await message.answer_rich(
             rich_message=InputRichMessage(
                 markdown=f"""{e("warning", "⚠️")} **Noto'g'ri format!**
@@ -143,9 +165,6 @@ Karta filtri: `{mask}` etib belgilandi."""
 
 @router.message(Command("unsetcard"))
 async def cmd_unsetcard(message: Message):
-    if is_admin(message.from_user.id):  # type: ignore
-        return
-
     merchant_service, db = get_services()
     try:
         success = merchant_service.unset_receiving_card_mask(message.from_user.id) # type: ignore
@@ -165,19 +184,20 @@ async def cmd_unsetcard(message: Message):
 
 @router.message(Command("setwebhook"))
 async def cmd_setwebhook(message: Message):
-    if is_admin(message.from_user.id):  # type: ignore
+    if not message.text:
         return
-    parts = message.text.split(" ", 1)  # type: ignore
+    parts = message.text.split(" ", 1)
     if len(parts) < 2:
         await message.answer_rich(
             rich_message=InputRichMessage(markdown="Usage: /setwebhook https://...")
         )
         return
     url = parts[1].strip()
-    if not url.startswith("http://") and not url.startswith("https://"):
+    is_valid, reason = validate_webhook_url(url)
+    if not is_valid:
         await message.answer_rich(
             rich_message=InputRichMessage(
-                markdown=f"{e('globe', '🌐')} **Noto'g'ri Webhook manzili!**"
+                markdown=f"{e('globe', '🌐')} **Noto'g'ri Webhook manzili!**\n{reason}"
             )
         )
         return
@@ -229,7 +249,15 @@ Bot endi SMS xabarlaringizni o'qimaydi."""
 
 @router.message(AuthFlow.AWAITING_PHONE)
 async def process_phone(message: Message, state: FSMContext):
-    text = message.text.strip()  # type: ignore
+    if not message.text:
+        await message.answer_rich(
+            rich_message=InputRichMessage(
+                markdown=f"""{e("phone", "📱")} **Telefon raqam noto'g'ri!**
+Format: `+998901234567`"""
+            )
+        )
+        return
+    text = message.text.strip()
     if not text.startswith("+") or len(text) < 10:
         await message.answer_rich(
             rich_message=InputRichMessage(
@@ -238,6 +266,7 @@ Format: `+998901234567`"""
             )
         )
         return
+    await _prune_stale_user_states()
     await message.answer_rich(
         rich_message=InputRichMessage(
             markdown=f"{e('email_send', '📨')} **Tasdiqlash kodi yuborilmoqda...**"
@@ -247,7 +276,10 @@ Format: `+998901234567`"""
     await temp_client.connect()
     try:
         sent = await temp_client.send_code_request(text)
-        user_states[message.from_user.id] = {"temp_client": temp_client}  # type: ignore
+        user_states[message.from_user.id] = {  # type: ignore
+            "temp_client": temp_client,
+            "created_at": time.monotonic(),
+        }
         await state.update_data(phone=text, phone_code_hash=sent.phone_code_hash)
         await state.set_state(AuthFlow.AWAITING_CODE)
         await message.answer_rich(
@@ -258,15 +290,27 @@ Format: `+998901234567`"""
         )
     except Exception as ex:
         logger.error(f"send_code_request failed: {ex}")
+        if temp_client.is_connected():
+            await temp_client.disconnect()
         await message.answer_rich(
-            rich_message=InputRichMessage(markdown=f"{e('cross', '❌')} Failed: {ex}")
+            rich_message=InputRichMessage(
+                markdown=f"{e('cross', '❌')} Kod yuborishda xatolik yuz berdi. /start orqali qayta urinib ko'ring."
+            )
         )
         await _cleanup_state(message.from_user.id, state)  # type: ignore
 
 
 @router.message(AuthFlow.AWAITING_CODE)
 async def process_code(message: Message, state: FSMContext):
-    text = message.text.strip().upper()  # type: ignore
+    if not message.text:
+        await message.answer_rich(
+            rich_message=InputRichMessage(
+                markdown=f"""{e("warning", "⚠️")} **Format:**
+`CODE 12345`"""
+            )
+        )
+        return
+    text = message.text.strip().upper()
     if not text.startswith("CODE "):
         await message.answer_rich(
             rich_message=InputRichMessage(
@@ -303,7 +347,7 @@ async def process_code(message: Message, state: FSMContext):
         logger.error(f"sign_in failed: {ex}")
         await message.answer_rich(
             rich_message=InputRichMessage(
-                markdown=f"{e('cross', '❌')} **Ulanishda xatolik:** {ex}"
+                markdown=f"{e('cross', '❌')} **Ulanishda xatolik yuz berdi.** /start orqali qayta urinib ko'ring."
             )
         )
         await _cleanup_state(message.from_user.id, state)  # type: ignore
@@ -311,7 +355,18 @@ async def process_code(message: Message, state: FSMContext):
 
 @router.message(AuthFlow.AWAITING_2FA)
 async def process_2fa(message: Message, state: FSMContext):
-    password = message.text.strip()  # type: ignore
+    if not message.text:
+        await message.answer_rich(
+            rich_message=InputRichMessage(
+                markdown=f"{e('lock', '🔐')} Iltimos, parolni matn ko'rinishida yuboring."
+            )
+        )
+        return
+    password = message.text.strip()
+    try:
+        await message.delete()
+    except Exception as ex:
+        logger.debug(f"Could not delete 2FA password message: {ex}")
     data = await state.get_data()
     phone = data["phone"]
     udata = user_states.get(message.from_user.id, {})  # type: ignore
@@ -330,7 +385,9 @@ async def process_2fa(message: Message, state: FSMContext):
     except Exception as ex:
         logger.error(f"sign_in 2fa failed: {ex}")
         await message.answer_rich(
-            rich_message=InputRichMessage(markdown=f"{e('cross', '❌')} **Xato:** {ex}")
+            rich_message=InputRichMessage(
+                markdown=f"{e('cross', '❌')} **2FA paroli noto'g'ri yoki xatolik yuz berdi.** /start orqali qayta urinib ko'ring."
+            )
         )
         await _cleanup_state(message.from_user.id, state)  # type: ignore
 
@@ -350,6 +407,8 @@ async def _finish_login(
         )
         merchant_id = merchant.id
         raw_key_to_show = raw_api_key if is_new else "********"
+        db.refresh(merchant)
+        db.expunge(merchant)
     finally:
         db.close()
 
@@ -359,7 +418,7 @@ async def _finish_login(
 
     import autopay.worker.aiogram_bot as main_bot
     if main_bot._client_manager:
-        await main_bot._client_manager.start_client(merchant_id, session_string)
+        await main_bot._client_manager.start_client(merchant)
 
     msg = f"{e('party', '🎉')} **Ajoyib! Hisobingiz ulandi.**\n\n"
     msg += f"{e('id', '🆔')} **Merchant ID:** `{merchant_id}`\n"

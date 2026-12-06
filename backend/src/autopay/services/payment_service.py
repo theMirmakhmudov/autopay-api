@@ -3,62 +3,73 @@ import hashlib
 import hmac
 import json
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 from typing import Optional
 
 import httpx
 from sqlalchemy.orm import Session
 
-from autopay.models.payment import PaymentIntent, ProcessedPayment
+from autopay.core.security import validate_webhook_url
+from autopay.models.payment import PaymentIntent, ProcessedPayment, utcnow
 from autopay.repositories.payment_repo import PaymentRepository
 from autopay.schemas.payload import (
     CreatePaymentRequest,
     CreatePaymentResponse,
+    PaymentStatusResponse,
     TelegramWebhookPayload,
 )
 
 logger = logging.getLogger(__name__)
 
-# Fix #5: Max UZS difference allowed before we refuse and force user to wait
-MAX_COLLISION_OFFSET_TIYINS = (
-    5000  # 50 UZS in tiyins (handles up to 50 concurrent identical payments)
-)
+# Max UZS offset allowed (50 UZS = 5000 tiyins, up to 51 concurrent slots per base amount)
+MAX_COLLISION_OFFSET_TIYINS = 5000
+
+
+class CollisionCapExceededError(Exception):
+    """Raised when all +0..+50 UZS collision slots for a base amount are occupied."""
+
+
+class PaymentNotFoundError(Exception):
+    """Raised when a payment intent does not exist for the merchant."""
+
+
+class PaymentNotPendingError(Exception):
+    """Raised when an operation requires a PENDING payment intent."""
 
 
 class PaymentService:
     def __init__(self, db: Session):
+        self.db = db
         self.repo = PaymentRepository(db)
 
     def create_payment_intent(
         self, merchant_id: str, request: CreatePaymentRequest
     ) -> CreatePaymentResponse:
         """
-        Creates a payment intent with hybrid collision resolution.
-        Fix #1: All amounts handled in tiyins (integer).
-        Fix #5: Caps dynamic offset at 10 UZS max.
+        Creates a payment intent using lowest-free-slot collision resolution
+        capped at +50 UZS above the requested base amount.
         """
-        expires_at = datetime.now(timezone.utc) + timedelta(minutes=5)
+        expires_at = utcnow() + timedelta(minutes=5)
         base_tiyins = round(request.base_amount * 100)
 
-        max_expected = self.repo.get_max_expected_amount_for_base(merchant_id, base_tiyins)
+        self.repo.lock_merchant(merchant_id)
+        used_amounts = self.repo.get_active_expected_amounts_in_range(
+            merchant_id, base_tiyins, base_tiyins + MAX_COLLISION_OFFSET_TIYINS
+        )
 
-        has_collision = False
-        if max_expected is not None:
-            next_expected = max_expected + 100  # +100 tiyins = +1.00 UZS
+        expected_tiyins: Optional[int] = None
+        for candidate in range(base_tiyins, base_tiyins + MAX_COLLISION_OFFSET_TIYINS + 1, 100):
+            if candidate not in used_amounts:
+                expected_tiyins = candidate
+                break
 
-            # Fix #5: If we've already gone 10 UZS above base, don't increment further
-            if (next_expected - base_tiyins) > MAX_COLLISION_OFFSET_TIYINS:
-                # Too many collisions — tell frontend to show "please wait" only
-                expected_tiyins = next_expected
-                has_collision = True
-                force_wait = True
-            else:
-                expected_tiyins = next_expected
-                has_collision = True
-                force_wait = False
-        else:
-            expected_tiyins = base_tiyins
-            force_wait = False
+        if expected_tiyins is None:
+            raise CollisionCapExceededError(
+                "Too many concurrent payments for this amount. Please wait a moment and try again."
+            )
+
+        has_collision = expected_tiyins != base_tiyins
+        force_wait = False
 
         intent = self.repo.create_intent(
             merchant_id=merchant_id,
@@ -76,6 +87,29 @@ class PaymentService:
             expected_amount=float(intent.expected_amount_tiyins) / 100.0,
             expires_at=intent.expires_at,  # type: ignore
         )
+
+    def get_payment_status(self, merchant_id: str, payment_id: str) -> PaymentStatusResponse:
+        """Fetch status details for a merchant's payment intent."""
+        intent = self.repo.get_intent(payment_id, merchant_id)
+        if not intent:
+            raise PaymentNotFoundError("Payment not found")
+        return PaymentStatusResponse(
+            payment_id=str(intent.id),
+            status=str(intent.status),
+            expected_amount=intent.expected_amount,
+            expires_at=intent.expires_at,  # type: ignore
+        )
+
+    def cancel_payment_intent(self, merchant_id: str, payment_id: str) -> PaymentIntent:
+        """Cancel a PENDING payment intent for the merchant."""
+        intent = self.repo.get_intent(payment_id, merchant_id)
+        if not intent:
+            raise PaymentNotFoundError("Payment not found")
+        if intent.status != "PENDING":
+            raise PaymentNotPendingError(
+                f"Cannot cancel a payment with status '{intent.status}'"
+            )
+        return self.repo.cancel_intent(intent)
 
     def process_telegram_webhook(self, payload: TelegramWebhookPayload, merchant_id: str) -> dict:
         """
@@ -172,14 +206,21 @@ class PaymentService:
 
     def get_revenue_tiyins(self) -> int:
         from sqlalchemy import func
-        return self.db.query(func.sum(PaymentIntent.expected_amount_tiyins)).filter(
-            PaymentIntent.status == "PAID"
-        ).scalar() or 0
+
+        result = (
+            self.db.query(func.sum(PaymentIntent.expected_amount_tiyins))
+            .filter(PaymentIntent.status == "PAID")
+            .scalar()
+        )
+        return int(result or 0)
 
     def get_recent_transactions(self, limit: int = 5) -> list[ProcessedPayment]:
-        return self.db.query(ProcessedPayment).order_by(
-            ProcessedPayment.date_received.desc()
-        ).limit(limit).all()
+        return list(
+            self.db.query(ProcessedPayment)
+            .order_by(ProcessedPayment.date_received.desc())
+            .limit(limit)
+            .all()
+        )
 
     def get_recent_unparsed_errors(self, limit: int = 5):
         from autopay.models.payment import UnparsedMessage
@@ -213,6 +254,11 @@ async def fire_webhook_with_retry(
     Fix #10: Retries 3 times with exponential backoff (1s, 2s, 4s).
     Security: Signs the payload using HMAC-SHA256 if a secret is provided.
     """
+    is_valid, reason = validate_webhook_url(webhook_url)
+    if not is_valid:
+        logger.warning(f"Blocked webhook delivery to invalid URL {webhook_url}: {reason}")
+        return
+
     payload = {
         "event": "payment.success",
         "data": {
@@ -223,16 +269,18 @@ async def fire_webhook_with_retry(
         },
     }
 
+    payload_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     headers = {"Content-Type": "application/json"}
     if secret:
-        payload_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         signature = hmac.new(secret.encode("utf-8"), payload_bytes, hashlib.sha256).hexdigest()
         headers["X-Webhook-Signature"] = signature
 
-    async with httpx.AsyncClient() as client:
+    async with httpx.AsyncClient(follow_redirects=False) as client:
         for attempt in range(3):
             try:
-                resp = await client.post(webhook_url, json=payload, headers=headers, timeout=5.0)
+                resp = await client.post(
+                    webhook_url, content=payload_bytes, headers=headers, timeout=5.0
+                )
                 resp.raise_for_status()
                 logger.info(f"Webhook delivered to {webhook_url} (attempt {attempt + 1})")
                 return

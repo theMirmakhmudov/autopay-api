@@ -1,4 +1,4 @@
-from aiogram.types import InlineKeyboardButton, RichTextCustomEmoji
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, RichTextCustomEmoji
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from autopay.core.config import settings
@@ -56,7 +56,7 @@ def is_admin(user_id: int) -> bool:
     ]
     return user_id in admin_ids
 
-def get_admin_keyboard():
+def get_admin_keyboard() -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     builder.row(
         InlineKeyboardButton(
@@ -101,4 +101,4 @@ def get_admin_keyboard():
             text="Close", callback_data="admin_close", icon_custom_emoji_id=EMOJIS["cross"]
         ),
     )
-    return builder.as_markup()
+    return InlineKeyboardMarkup(inline_keyboard=builder.export())
