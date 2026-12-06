@@ -6,6 +6,7 @@ pydantic-settings
 telethon
 cryptography
 psycopg2-binary
+psycopg[binary]
 asyncpg
 websockets
 httpx
