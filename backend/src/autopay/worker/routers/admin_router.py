@@ -2,6 +2,7 @@ import logging
 from typing import Any
 
 from aiogram import F, Router
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -9,14 +10,16 @@ from aiogram.types import (
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    InputRichBlockDetails,
+    InputRichBlockParagraph,
+    InputRichBlockSectionHeading,
+    InputRichBlockTable,
+    InputRichBlockUnion,
     InputRichMessage,
     Message,
-    RichBlockDetails,
-    RichBlockParagraph,
-    RichBlockSectionHeading,
-    RichBlockTable,
     RichBlockTableCell,
     RichTextBold,
+    RichTextItalic,
 )
 
 from autopay.core.database import SessionLocal
@@ -33,6 +36,20 @@ def _back_markup(text: str = "🔙 Back") -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[[InlineKeyboardButton(text=text, callback_data="admin_back")]]
     )
+
+
+async def _safe_edit_rich(
+    message: Any,
+    rich_message: InputRichMessage,
+    reply_markup: InlineKeyboardMarkup | None = None,
+) -> None:
+    if message is None:
+        return
+    try:
+        await message.edit_text(rich_message=rich_message, reply_markup=reply_markup)
+    except TelegramBadRequest as ex:
+        if "message is not modified" not in str(ex).lower():
+            raise
 
 class AdminFlow(StatesGroup):
     AWAITING_NEW_MERCHANT_ID = State()
@@ -78,10 +95,9 @@ async def send_stats(target: (Message | CallbackQuery)):
 """
     markup = _back_markup() if isinstance(target, CallbackQuery) else None
     if isinstance(target, CallbackQuery):
-        await target.message.edit_text(  # type: ignore
-            rich_message=InputRichMessage(  # type: ignore
-                markdown=text
-            ),
+        await _safe_edit_rich(
+            target.message,
+            InputRichMessage(markdown=text),
             reply_markup=markup,
         )
     else:
@@ -102,12 +118,14 @@ async def send_merchants(target: (Message | CallbackQuery)):
     finally:
         db.close()
 
-    blocks: list[Any] = [
-        RichBlockSectionHeading(size=1, text=[rich_e("group", "👥"), " Registered Merchants"])
+    blocks: list[InputRichBlockUnion] = [
+        InputRichBlockSectionHeading(
+            size=1, text=[rich_e("group", "👥"), " Registered Merchants"]
+        )
     ]
 
     if not merchants:
-        blocks.append(RichBlockParagraph(text="*No merchants found.*"))
+        blocks.append(InputRichBlockParagraph(text=[RichTextItalic(text="No merchants found.")]))
     else:
         cells = [
             [
@@ -130,10 +148,10 @@ async def send_merchants(target: (Message | CallbackQuery)):
             )
 
         blocks.append(
-            RichBlockDetails(
+            InputRichBlockDetails(
                 is_open=False,
                 summary=[RichTextBold(text="View Merchants")],
-                blocks=[RichBlockTable(is_bordered=True, is_striped=True, cells=cells)],
+                blocks=[InputRichBlockTable(is_bordered=True, is_striped=True, cells=cells)],
             )
         )
 
@@ -141,7 +159,7 @@ async def send_merchants(target: (Message | CallbackQuery)):
 
     msg = InputRichMessage(blocks=blocks)
     if isinstance(target, CallbackQuery):
-        await target.message.edit_text(rich_message=msg, reply_markup=markup)  # type: ignore
+        await _safe_edit_rich(target.message, msg, reply_markup=markup)
     else:
         await target.answer_rich(rich_message=msg, reply_markup=markup)
 
@@ -224,11 +242,9 @@ async def cb_revenue(query: CallbackQuery):
 | Total Volume | **{total_revenue:,.0f}** UZS |
 
 *(Sum of all successfully paid intents)*"""
-    await query.message.edit_text(  # type: ignore
-        rich_message=InputRichMessage(
-            # type: ignore
-            markdown=text
-        ),
+    await _safe_edit_rich(
+        query.message,
+        InputRichMessage(markdown=text),
         reply_markup=_back_markup(),
     )
 
@@ -256,11 +272,9 @@ async def cb_recent(query: CallbackQuery):
             source_emoji = "💳" if r.source in ("PAYME", "CLICK") else e("bank", "🏦")
             text += f"""| `#{str(r.id)[:6]}` | {source_emoji} {r.source} | **{amount:,.0f}** | `{r.date_received.strftime("%Y-%m-%d %H:%M")}` | {e("check", "✅")} **{r.status}** |
 """
-    await query.message.edit_text(  # type: ignore
-        rich_message=InputRichMessage(
-            # type: ignore
-            markdown=text
-        ),
+    await _safe_edit_rich(
+        query.message,
+        InputRichMessage(markdown=text),
         reply_markup=_back_markup(),
     )
 
@@ -281,18 +295,19 @@ async def cb_errors(query: CallbackQuery):
     if not errors:
         text += f"{e('check', '✅')} *All systems normal.*"
     else:
-        text += "~View Errors~\n"
         text += "| Error | Date | Text |\n"
         text += "|:---|:---|:---|\n"
         for er in errors:
-            text += f"""| {er.error_reason} | {er.date_received.strftime("%Y-%m-%d %H:%M")} | `{er.raw_text[:50]}...` |
-"""
-        text += "~"
-    await query.message.edit_text(  # type: ignore
-        rich_message=InputRichMessage(
-            # type: ignore
-            markdown=text
-        ),
+            reason = str(er.error_reason).replace("\n", " ").replace("|", "/")
+            snippet = (
+                str(er.raw_text)[:50].replace("\n", " ").replace("|", "/").replace("`", "'")
+            )
+            text += (
+                f"| {reason} | {er.date_received.strftime('%Y-%m-%d %H:%M')} | `{snippet}...` |\n"
+            )
+    await _safe_edit_rich(
+        query.message,
+        InputRichMessage(markdown=text),
         reply_markup=_back_markup(),
     )
 
@@ -304,9 +319,9 @@ async def cb_broadcast(query: CallbackQuery, state: FSMContext):
         return
     await query.answer()
     await state.set_state(AdminFlow.AWAITING_BROADCAST)
-    await query.message.edit_text(  # type: ignore
-        rich_message=InputRichMessage(
-            # type: ignore
+    await _safe_edit_rich(
+        query.message,
+        InputRichMessage(
             markdown=f"""**{e("megaphone", "📢")} Broadcast Mode Activated**
 
 Send the message you want to broadcast."""
@@ -315,7 +330,7 @@ Send the message you want to broadcast."""
     )
 
 
-@router.message(AdminFlow.AWAITING_BROADCAST)
+@router.message(AdminFlow.AWAITING_BROADCAST, ~F.text.startswith("/"))
 async def process_broadcast(message: Message, state: FSMContext):
     if not is_admin(message.from_user.id):  # type: ignore
         return
@@ -414,11 +429,9 @@ async def cb_payments(query: CallbackQuery):
     if nav:
         rows.append(nav)
     rows.append([InlineKeyboardButton(text="🔙 Back", callback_data="admin_back")])
-    await query.message.edit_text(  # type: ignore
-        rich_message=InputRichMessage(
-            # type: ignore
-            markdown=text
-        ),
+    await _safe_edit_rich(
+        query.message,
+        InputRichMessage(markdown=text),
         reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
     )
 
@@ -430,9 +443,9 @@ async def cb_add_merchant(query: CallbackQuery, state: FSMContext):
         return
     await query.answer()
     await state.set_state(AdminFlow.AWAITING_NEW_MERCHANT_ID)
-    await query.message.edit_text(  # type: ignore
-        rich_message=InputRichMessage(
-            # type: ignore
+    await _safe_edit_rich(
+        query.message,
+        InputRichMessage(
             markdown=f"""**{e("plus", "➕")} Add a New Merchant**
 
 Please reply with the Telegram User ID of the new merchant."""
@@ -441,7 +454,7 @@ Please reply with the Telegram User ID of the new merchant."""
     )
 
 
-@router.message(AdminFlow.AWAITING_NEW_MERCHANT_ID)
+@router.message(AdminFlow.AWAITING_NEW_MERCHANT_ID, ~F.text.startswith("/"))
 async def process_new_merchant(message: Message, state: FSMContext):
     if not is_admin(message.from_user.id):  # type: ignore
         return
@@ -489,11 +502,9 @@ async def cb_admin_back(query: CallbackQuery, state: FSMContext):
         return
     await query.answer()
     await state.clear()
-    await query.message.edit_text(  # type: ignore
-        rich_message=InputRichMessage(
-            # type: ignore
-            markdown=f"**{e('shield', '🛡️')} Admin Control Panel**"
-        ),
+    await _safe_edit_rich(
+        query.message,
+        InputRichMessage(markdown=f"**{e('shield', '🛡️')} Admin Control Panel**"),
         reply_markup=get_admin_keyboard(),
     )
 
@@ -505,4 +516,5 @@ async def cb_admin_close(query: CallbackQuery, state: FSMContext):
         return
     await query.answer()
     await state.clear()
-    await query.message.delete()  # type: ignore
+    if query.message is not None:
+        await query.message.delete()  # type: ignore

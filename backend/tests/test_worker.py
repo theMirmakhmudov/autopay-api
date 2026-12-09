@@ -244,3 +244,100 @@ async def test_merchant_router_fixes(db_session, monkeypatch):
     )
     await merchant_router.cmd_setwebhook(ssrf_msg)
     assert "Noto'g'ri Webhook manzili" in ssrf_msg.answer_rich.await_args.kwargs["rich_message"].markdown
+
+
+@pytest.mark.asyncio
+async def test_admin_panel_buttons_all_validate_rich_messages(db_session, monkeypatch):
+    from aiogram.types import CallbackQuery
+
+    from autopay.services.merchant_service import MerchantService
+
+    monkeypatch.setattr("autopay.core.config.settings.ADMIN_TELEGRAM_IDS", "111")
+    monkeypatch.setattr(
+        "autopay.worker.routers.admin_router.get_services",
+        lambda: (MerchantService(db_session), PaymentService(db_session), MagicMock()),
+    )
+
+    def make_query():
+        q = MagicMock(spec=CallbackQuery)
+        q.from_user = SimpleNamespace(id=111)
+        q.data = "admin_back"
+        q.answer = AsyncMock()
+        q.message = SimpleNamespace(edit_text=AsyncMock(), delete=AsyncMock())
+        return q
+
+    # 1. Merchants button when empty
+    q_merchants_empty = make_query()
+    await admin_router.cb_merchants(q_merchants_empty)
+    q_merchants_empty.message.edit_text.assert_awaited_once()
+    assert isinstance(
+        q_merchants_empty.message.edit_text.await_args.kwargs["rich_message"], InputRichMessage
+    )
+
+    # 2. Merchants button with a real merchant row
+    db_session.add(
+        Merchant(
+            id="m_1",
+            name="Merchant_123",
+            telegram_id="123",
+            api_key_hash="hash_1",
+            phone_number="+998901234567",
+            is_connected=True,
+        )
+    )
+    db_session.commit()
+
+    q_merchants_pop = make_query()
+    await admin_router.cb_merchants(q_merchants_pop)
+    q_merchants_pop.message.edit_text.assert_awaited_once()
+    assert isinstance(
+        q_merchants_pop.message.edit_text.await_args.kwargs["rich_message"], InputRichMessage
+    )
+
+    # 3. Remaining admin panel buttons (Stats, Revenue, Errors, Broadcast, Add Merchant, Back)
+    q_stats = make_query()
+    await admin_router.cb_stats(q_stats)
+    q_stats.message.edit_text.assert_awaited_once()
+
+    q_rev = make_query()
+    await admin_router.cb_revenue(q_rev)
+    q_rev.message.edit_text.assert_awaited_once()
+
+    from autopay.models.payment import UnparsedMessage
+
+    db_session.add(
+        UnparsedMessage(
+            merchant_id="m_1",
+            message_id=99,
+            chat_username="humocardbot",
+            raw_text="Line1\n| pipe | `backtick`",
+            error_reason="Card mismatch\n| reason",
+            date_received=utcnow(),
+            is_resolved=False,
+        )
+    )
+    db_session.commit()
+
+    q_err = make_query()
+    await admin_router.cb_errors(q_err)
+    q_err.message.edit_text.assert_awaited_once()
+    err_md = q_err.message.edit_text.await_args.kwargs["rich_message"].markdown
+    assert "~View Errors~" not in err_md
+    assert "Line1 / pipe / 'backtick'" in err_md
+
+    state = SimpleNamespace(set_state=AsyncMock(), clear=AsyncMock())
+    q_bc = make_query()
+    await admin_router.cb_broadcast(q_bc, state)
+    q_bc.message.edit_text.assert_awaited_once()
+
+    q_add = make_query()
+    await admin_router.cb_add_merchant(q_add, state)
+    q_add.message.edit_text.assert_awaited_once()
+
+    q_back = make_query()
+    await admin_router.cb_admin_back(q_back, state)
+    q_back.message.edit_text.assert_awaited_once()
+
+    q_close = make_query()
+    await admin_router.cb_admin_close(q_close, state)
+    q_close.message.delete.assert_awaited_once()
