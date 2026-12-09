@@ -35,6 +35,7 @@ async def set_menus():
         return
     user_cmds = [
         BotCommand(command="start", description="Start the bot and link account"),
+        BotCommand(command="language", description="Change language (EN / RU / UZ)"),
         BotCommand(command="credentials", description="View your Merchant ID and Secrets"),
         BotCommand(command="setcard", description="Set receiving card last 4 digits"),
         BotCommand(command="unsetcard", description="Remove receiving card filter"),

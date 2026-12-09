@@ -32,6 +32,14 @@ class AllowedMerchant(Base):
     added_at = Column(DateTime, default=utcnow)
 
 
+class BotUserPreference(Base):
+    __tablename__ = "bot_user_preferences"
+
+    telegram_id = Column(String, primary_key=True)
+    language = Column(String(8), nullable=False, default="en")
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+
+
 class Merchant(Base):
     """
     A tenant on the SaaS platform.

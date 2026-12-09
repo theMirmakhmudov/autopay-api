@@ -1,7 +1,16 @@
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, RichTextCustomEmoji
+from typing import Any
+
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.types import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    InputRichMessage,
+    RichTextCustomEmoji,
+)
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from autopay.core.config import settings
+from autopay.worker.i18n import DEFAULT_LANGUAGE, t
 
 EMOJIS = {
     "stop": "5395695537687123235",
@@ -56,49 +65,75 @@ def is_admin(user_id: int) -> bool:
     ]
     return user_id in admin_ids
 
-def get_admin_keyboard() -> InlineKeyboardMarkup:
+def get_admin_keyboard(lang: str = DEFAULT_LANGUAGE) -> InlineKeyboardMarkup:
     builder = InlineKeyboardBuilder()
     builder.row(
         InlineKeyboardButton(
-            text="Stats", callback_data="admin_stats", icon_custom_emoji_id=EMOJIS["stats"]
+            text=t("btn_stats", lang),
+            callback_data="admin_stats",
+            icon_custom_emoji_id=EMOJIS["stats"],
         ),
         InlineKeyboardButton(
-            text="Merchants", callback_data="admin_merchants", icon_custom_emoji_id=EMOJIS["group"]
-        ),
-    )
-    builder.row(
-        InlineKeyboardButton(
-            text="Revenue", callback_data="admin_revenue", icon_custom_emoji_id=EMOJIS["money"]
-        ),
-        InlineKeyboardButton(
-            text="Recent", callback_data="admin_recent", icon_custom_emoji_id=EMOJIS["chart"]
+            text=t("btn_merchants", lang),
+            callback_data="admin_merchants",
+            icon_custom_emoji_id=EMOJIS["group"],
         ),
     )
     builder.row(
         InlineKeyboardButton(
-            text="Errors", callback_data="admin_errors", icon_custom_emoji_id=EMOJIS["warning"]
+            text=t("btn_revenue", lang),
+            callback_data="admin_revenue",
+            icon_custom_emoji_id=EMOJIS["money"],
         ),
         InlineKeyboardButton(
-            text="Broadcast",
+            text=t("btn_recent", lang),
+            callback_data="admin_recent",
+            icon_custom_emoji_id=EMOJIS["chart"],
+        ),
+    )
+    builder.row(
+        InlineKeyboardButton(
+            text=t("btn_errors", lang),
+            callback_data="admin_errors",
+            icon_custom_emoji_id=EMOJIS["warning"],
+        ),
+        InlineKeyboardButton(
+            text=t("btn_broadcast", lang),
             callback_data="admin_broadcast",
             icon_custom_emoji_id=EMOJIS["megaphone"],
         ),
     )
     builder.row(
         InlineKeyboardButton(
-            text="View All Payments",
+            text=t("btn_view_all_payments", lang),
             callback_data="admin_payments_0",
             icon_custom_emoji_id=EMOJIS["stats"],
         )
     )
     builder.row(
         InlineKeyboardButton(
-            text="Add Merchant",
+            text=t("btn_add_merchant", lang),
             callback_data="admin_add_merchant",
             icon_custom_emoji_id=EMOJIS["plus"],
         ),
         InlineKeyboardButton(
-            text="Close", callback_data="admin_close", icon_custom_emoji_id=EMOJIS["cross"]
+            text=t("btn_close", lang),
+            callback_data="admin_close",
+            icon_custom_emoji_id=EMOJIS["cross"],
         ),
     )
     return InlineKeyboardMarkup(inline_keyboard=builder.export())
+
+
+async def _safe_edit_rich(
+    message: Any,
+    rich_message: InputRichMessage,
+    reply_markup: InlineKeyboardMarkup | None = None,
+) -> None:
+    if message is None:
+        return
+    try:
+        await message.edit_text(rich_message=rich_message, reply_markup=reply_markup)
+    except TelegramBadRequest as ex:
+        if "message is not modified" not in str(ex).lower():
+            raise
