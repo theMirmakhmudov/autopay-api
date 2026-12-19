@@ -17,6 +17,8 @@ if sentry_dsn:
     sentry_sdk.init(
         dsn=sentry_dsn,
         traces_sample_rate=1.0,
+        send_default_pii=False,
+        include_local_variables=False,
     )
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")

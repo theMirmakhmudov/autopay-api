@@ -1,8 +1,9 @@
-from fastapi import APIRouter, BackgroundTasks, Depends, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, status
 from sqlalchemy.orm import Session
 
 from autopay.core.database import get_db
-from autopay.core.security import get_current_merchant
+from autopay.core.rate_limit import limiter
+from autopay.core.security import verify_internal_webhook_secret
 from autopay.models.payment import Merchant
 from autopay.schemas.base import BaseResponse, create_error_response, create_success_response
 from autopay.schemas.payload import TelegramWebhookPayload
@@ -14,30 +15,35 @@ router = APIRouter()
 @router.post(
     "/telegram",
     response_model=BaseResponse[dict],
-    summary="Receive Telegram Userbot notification",
+    summary="Receive Telegram Userbot notification (internal)",
     description=(
-        "Called by the Telegram Userbot when a new payment notification arrives. "
-        "Pass merchant_id as a query parameter so the platform knows which merchant "
-        "this notification belongs to. Authentication is via the X-API-Key header."
+        "Internal endpoint for external Telegram Userbot workers. Disabled by default "
+        "unless INTERNAL_WEBHOOK_SECRET is configured and supplied via X-Internal-Secret."
     ),
 )
+@limiter.limit("20/second")
 def receive_telegram_webhook(
+    request: Request,
     payload: TelegramWebhookPayload,
     background_tasks: BackgroundTasks,
     merchant_id: str = Query(
         ..., description="The merchant's unique ID to route this notification correctly"
     ),
     db: Session = Depends(get_db),
-    merchant: Merchant = Depends(get_current_merchant),
+    _: None = Depends(verify_internal_webhook_secret),
 ):
-    # Ensure the merchant_id in the query param matches the authenticated merchant
-    if merchant.id != merchant_id:
+    merchant = db.query(Merchant).filter(Merchant.id == merchant_id).first()
+    if not merchant:
         return create_error_response(
-            message="merchant_id does not match your API key", error_code="MERCHANT_MISMATCH"
+            message="Merchant not found", error_code="MERCHANT_NOT_FOUND"
+        )
+    if merchant.is_banned:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail="Merchant account is banned"
         )
 
     service = PaymentService(db)
-    result = service.process_telegram_webhook(payload, merchant.id)
+    result = service.process_telegram_webhook(payload, str(merchant.id))
 
     if result["status"] in ("PROCESSED_AND_MATCHED", "PROCESSED_UNMATCHED"):
         payment = result["payment"]

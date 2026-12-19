@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import Optional
 
 from pydantic import BaseModel, Field
 
@@ -7,8 +8,18 @@ from pydantic import BaseModel, Field
 
 class TelegramWebhookPayload(BaseModel):
     message_id: int = Field(..., description="Unique message ID from Telegram")
-    chat_username: str = Field(..., description="Username of the bank bot (e.g. 'clickuz')")
-    raw_text: str = Field(..., description="Full raw text of the notification")
+    chat_username: str = Field(
+        ...,
+        min_length=1,
+        max_length=128,
+        description="Username of the bank bot (e.g. 'humocardbot')",
+    )
+    raw_text: str = Field(
+        ...,
+        min_length=1,
+        max_length=4096,
+        description="Full raw text of the notification",
+    )
     date_received: datetime = Field(..., description="When the message was received")
 
 
@@ -18,9 +29,10 @@ class TelegramWebhookPayload(BaseModel):
 class CreatePaymentRequest(BaseModel):
     base_amount: float = Field(
         ...,
-        gt=0,
+        ge=1,
+        le=1_000_000_000,
         allow_inf_nan=False,
-        description="Amount in UZS (must be greater than 0)",
+        description="Amount in UZS (between 1 and 1,000,000,000)",
         json_schema_extra={"example": 35000},
     )
 
@@ -37,6 +49,10 @@ class CreatePaymentResponse(BaseModel):
     )
     expected_amount: float = Field(..., description="The exact amount the user MUST transfer")
     expires_at: datetime
+    ws_token: Optional[str] = Field(
+        default=None,
+        description="Short-lived, single-payment WebSocket token for browser/URL clients",
+    )
 
 
 class PaymentStatusResponse(BaseModel):

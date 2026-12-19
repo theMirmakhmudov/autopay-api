@@ -1,17 +1,27 @@
+FROM python:3.11-slim AS builder
+
+WORKDIR /build
+
+RUN apt-get update && apt-get install -y --no-install-recommends gcc libpq-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY pyproject.toml README.md LICENSE ./
+COPY src ./src
+
+RUN pip wheel --no-cache-dir --wheel-dir /wheels .
+
 FROM python:3.11-slim
 
 WORKDIR /app
 
-# Install system dependencies (needed for compiling some python packages if any)
-RUN apt-get update && apt-get install -y gcc libpq-dev && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends libpq5 \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home --shell /usr/sbin/nologin autopay
 
-# Copy the application source
-COPY . .
+COPY --from=builder /wheels /wheels
+RUN pip install --no-cache-dir --no-index --find-links=/wheels autopaybot \
+    && rm -rf /wheels
 
-# Install the application as a package
-RUN pip install --default-timeout=100 --no-cache-dir .
-
-# Remove unnecessary requirements.txt if present
-RUN rm -f requirements.txt
+USER autopay
 
 # The command is defined in docker-compose.yml because we use this image for both API and Worker

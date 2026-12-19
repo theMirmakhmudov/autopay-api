@@ -8,6 +8,8 @@ from autopay.core.config import settings
 
 logger = logging.getLogger(__name__)
 
+_SUBSCRIBER_QUEUE_MAXSIZE = 16
+
 
 def _asyncpg_dsn(url: str) -> Optional[str]:
     """Convert SQLAlchemy DB URL to an asyncpg DSN, or None if not PostgreSQL."""
@@ -25,18 +27,39 @@ def _asyncpg_dsn(url: str) -> Optional[str]:
 class PaymentNotificationHub:
     """
     Multiplexes PostgreSQL LISTEN/NOTIFY updates over a single shared asyncpg
-    connection to all connected WebSocket clients.
+    connection to all connected WebSocket clients and tracks per-merchant
+    WebSocket connection limits.
     """
 
     def __init__(self) -> None:
         self._subscribers: dict[str, set[asyncio.Queue[str]]] = {}
+        self._merchant_connections: dict[str, int] = {}
         self._conn: Optional[asyncpg.Connection] = None
         self._lock = asyncio.Lock()
+
+    def acquire_connection(self, merchant_id: str, max_connections: int) -> bool:
+        """Reserve a WebSocket slot for merchant_id if below max_connections."""
+        current = self._merchant_connections.get(merchant_id, 0)
+        if current >= max_connections:
+            return False
+        self._merchant_connections[merchant_id] = current + 1
+        return True
+
+    def release_connection(self, merchant_id: str) -> None:
+        """Release a previously reserved WebSocket slot for merchant_id."""
+        current = self._merchant_connections.get(merchant_id, 0)
+        if current <= 1:
+            self._merchant_connections.pop(merchant_id, None)
+        else:
+            self._merchant_connections[merchant_id] = current - 1
 
     def publish(self, payment_id: str, status: str) -> None:
         """Push a status update to all local subscribers for payment_id."""
         for queue in list(self._subscribers.get(payment_id, ())):
-            queue.put_nowait(status)
+            try:
+                queue.put_nowait(status)
+            except asyncio.QueueFull:
+                logger.warning(f"Dropping WebSocket notification for full queue on {payment_id}")
 
     def _on_notify(
         self, connection: Any, pid: int, channel: str, payload: str
@@ -64,7 +87,7 @@ class PaymentNotificationHub:
 
     async def subscribe(self, payment_id: str) -> asyncio.Queue[str]:
         await self._ensure_listener()
-        queue: asyncio.Queue[str] = asyncio.Queue()
+        queue: asyncio.Queue[str] = asyncio.Queue(maxsize=_SUBSCRIBER_QUEUE_MAXSIZE)
         self._subscribers.setdefault(payment_id, set()).add(queue)
         return queue
 

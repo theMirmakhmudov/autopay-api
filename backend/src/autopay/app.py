@@ -1,26 +1,26 @@
 import os
+from contextlib import asynccontextmanager
 
 import sentry_sdk
 import uvicorn
 from fastapi import FastAPI
+from slowapi import _rate_limit_exceeded_handler
+from slowapi.errors import RateLimitExceeded
+from slowapi.middleware import SlowAPIMiddleware
 
 from autopay.api import merchants, payments, webhooks
 from autopay.core.config import settings
+from autopay.core.rate_limit import limiter
+from autopay.core.ws_hub import payment_ws_hub
 
 sentry_dsn = os.getenv("SENTRY_DSN")
 if sentry_dsn:
     sentry_sdk.init(
         dsn=sentry_dsn,
         traces_sample_rate=1.0,
+        send_default_pii=False,
+        include_local_variables=False,
     )
-from contextlib import asynccontextmanager
-
-from slowapi import _rate_limit_exceeded_handler
-from slowapi.errors import RateLimitExceeded
-from slowapi.middleware import SlowAPIMiddleware
-
-from autopay.core.rate_limit import limiter
-from autopay.core.ws_hub import payment_ws_hub
 
 
 @asynccontextmanager

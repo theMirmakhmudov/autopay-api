@@ -10,6 +10,7 @@ psycopg[binary]
 asyncpg
 websockets
 httpx
+httpcore
 slowapi
 python-dotenv
 alembic

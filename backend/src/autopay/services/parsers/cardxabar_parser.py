@@ -1,21 +1,26 @@
 import re
 from typing import Any, Dict, Optional
 
-from .base_parser import BaseParser
+from .base_parser import AMOUNT_NUMBER_GROUP, BaseParser
 
 
 class CardXabarParser(BaseParser):
-    def parse(self, text: str) -> Optional[Dict[str, Any]]:
-        # DRAFT: We don't have the exact format of @CardXabarBot yet.
-        # This is a generic placeholder that looks for amounts and cards.
-        amount_match = re.search(r"([\d\s.,]+)\s*UZS", text, re.IGNORECASE)
-        card_match = re.search(r"\*(\d{4})", text)
+    _AMOUNT_PATTERN = re.compile(rf"{AMOUNT_NUMBER_GROUP}[ \t]*UZS", re.IGNORECASE)
+    _CARD_PATTERN = re.compile(r"\*(\d{4})")
 
+    def parse(self, text: str) -> Optional[Dict[str, Any]]:
+        amount_match = self._AMOUNT_PATTERN.search(text)
         if not amount_match:
             return None
 
+        amount_tiyins = self.extract_amount(amount_match.group(1))
+        if amount_tiyins <= 0:
+            return None
+
+        card_match = self._CARD_PATTERN.search(text)
+
         return {
-            "amount_tiyins": self.extract_amount(amount_match.group(1)),
+            "amount_tiyins": amount_tiyins,
             "currency": "UZS",
             "card_type": "UNKNOWN",
             "receiver_card_info": f"*{card_match.group(1)}" if card_match else None,

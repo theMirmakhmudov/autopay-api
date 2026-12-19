@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from sqlalchemy import (
     BigInteger,
     Boolean,
+    CheckConstraint,
     Column,
     DateTime,
     ForeignKey,
@@ -11,6 +12,11 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    UniqueConstraint,
+    text,
+)
+from sqlalchemy import (
+    false as sa_false,
 )
 from sqlalchemy.orm import relationship
 
@@ -58,8 +64,9 @@ class Merchant(Base):
     phone_number = Column(String, nullable=True)
     encrypted_session = Column(String, nullable=True)
     is_connected = Column(Boolean, default=False)
+    is_banned = Column(Boolean, nullable=False, default=False, server_default=sa_false())
 
-    # Outbound webhook URL for the merchant's own bot backend
+    # Outbound webhook URL and encrypted HMAC secret for the merchant's own backend
     webhook_url = Column(String, nullable=True)
     webhook_secret = Column(String, nullable=True)
 
@@ -79,9 +86,21 @@ class PaymentIntent(Base):
 
     __tablename__ = "payment_intents"
     __table_args__ = (
+        CheckConstraint("base_amount_tiyins > 0", name="ck_payment_intents_base_positive"),
+        CheckConstraint(
+            "expected_amount_tiyins > 0", name="ck_payment_intents_expected_positive"
+        ),
         Index("ix_payment_intents_match", "merchant_id", "status", "expected_amount_tiyins"),
         Index("ix_payment_intents_base", "merchant_id", "status", "base_amount_tiyins"),
         Index("ix_payment_intents_expiry", "status", "expires_at"),
+        Index(
+            "uq_payment_intents_active_amount",
+            "merchant_id",
+            "expected_amount_tiyins",
+            unique=True,
+            sqlite_where=text("status = 'PENDING'"),
+            postgresql_where=text("status = 'PENDING'"),
+        ),
     )
 
     id = Column(String, primary_key=True, default=generate_uuid)
@@ -119,6 +138,15 @@ class ProcessedPayment(Base):
     """
 
     __tablename__ = "processed_payments"
+    __table_args__ = (
+        UniqueConstraint(
+            "merchant_id",
+            "chat_username",
+            "message_id",
+            name="uq_processed_payments_merchant_chat_msg",
+        ),
+        CheckConstraint("amount_tiyins > 0", name="ck_processed_payments_amount_positive"),
+    )
 
     id = Column(Integer, primary_key=True, index=True)
     merchant_id = Column(String, ForeignKey("merchants.id"), nullable=False)

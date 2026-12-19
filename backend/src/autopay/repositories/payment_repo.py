@@ -1,6 +1,7 @@
 from datetime import datetime
 from typing import Optional
 
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from sqlalchemy.sql import text
 
@@ -43,6 +44,34 @@ class PaymentRepository:
         return merchant
 
     # --- Intents ---
+    def expire_merchant_stale_intents(self, merchant_id: str) -> list[str]:
+        """
+        Mark overdue PENDING intents for merchant_id as EXPIRED inside the current
+        transaction (before releasing the merchant row lock). Returns expired IDs.
+        """
+        now = utcnow()
+        stale_rows = (
+            self.db.query(PaymentIntent.id)
+            .filter(
+                PaymentIntent.merchant_id == merchant_id,
+                PaymentIntent.status == "PENDING",
+                PaymentIntent.expires_at <= now,
+            )
+            .all()
+        )
+        stale_ids = [str(row[0]) for row in stale_rows]
+        if stale_ids:
+            (
+                self.db.query(PaymentIntent)
+                .filter(
+                    PaymentIntent.id.in_(stale_ids),
+                    PaymentIntent.status == "PENDING",
+                    PaymentIntent.expires_at <= now,
+                )
+                .update({"status": "EXPIRED"}, synchronize_session="fetch")
+            )
+        return stale_ids
+
     def create_intent(
         self,
         merchant_id: str,
@@ -69,22 +98,22 @@ class PaymentRepository:
         )
 
     def get_active_intent_by_amount(
-        self, merchant_id: str, amount_tiyins: int
+        self, merchant_id: str, amount_tiyins: int, for_update: bool = False
     ) -> Optional[PaymentIntent]:
         """
         Fix #1: Integer tiyin comparison — no float precision bugs possible.
+        Optionally acquires a row lock (SELECT ... FOR UPDATE) for atomic matching.
         """
         now = utcnow()
-        return (
-            self.db.query(PaymentIntent)
-            .filter(
-                PaymentIntent.merchant_id == merchant_id,
-                PaymentIntent.expected_amount_tiyins == amount_tiyins,  # Safe: integer comparison
-                PaymentIntent.status == "PENDING",
-                PaymentIntent.expires_at > now,
-            )
-            .first()
+        query = self.db.query(PaymentIntent).filter(
+            PaymentIntent.merchant_id == merchant_id,
+            PaymentIntent.expected_amount_tiyins == amount_tiyins,
+            PaymentIntent.status == "PENDING",
+            PaymentIntent.expires_at > now,
         )
+        if for_update:
+            query = query.with_for_update()
+        return query.first()
 
     def get_active_expected_amounts_in_range(
         self, merchant_id: str, min_tiyins: int, max_tiyins: int
@@ -115,38 +144,128 @@ class PaymentRepository:
         except Exception:
             self.db.rollback()  # SQLite fallback during transition/testing
 
-    def mark_intent_paid(self, intent: PaymentIntent, payment_id: int):
-        intent.status = "PAID"  # type: ignore
-        intent.matched_payment_id = payment_id
+    def notify_expired_intents(self, intent_ids: list[str]) -> None:
+        """Emit PostgreSQL NOTIFY events for recently expired intents."""
+        for intent_id in intent_ids:
+            self._notify_status(intent_id, "EXPIRED")
+
+    def match_and_save_payment(
+        self,
+        payment_data: dict,
+        merchant_id: str,
+        amount_tiyins: int,
+    ) -> tuple[str, Optional[ProcessedPayment], Optional[PaymentIntent]]:
+        """
+        Atomically persist a ProcessedPayment and transition the matching PENDING
+        PaymentIntent to PAID in a single transaction, enforcing uniqueness and
+        preventing race conditions with concurrent webhooks, cancellations, or expiry.
+
+        Returns (outcome, payment, intent) where outcome is one of:
+        'MATCHED' | 'UNMATCHED' | 'DUPLICATE'.
+        """
+        active_intent = self.get_active_intent_by_amount(
+            merchant_id, amount_tiyins, for_update=True
+        )
+        if not active_intent:
+            return "UNMATCHED", None, None
+
+        intent_id = str(active_intent.id)
+        payment = ProcessedPayment(**{**payment_data, "status": "MATCHED"})
+        self.db.add(payment)
+        try:
+            self.db.flush()
+        except IntegrityError:
+            self.db.rollback()
+            return "DUPLICATE", None, None
+
+        now = utcnow()
+        updated = (
+            self.db.query(PaymentIntent)
+            .filter(
+                PaymentIntent.id == intent_id,
+                PaymentIntent.status == "PENDING",
+                PaymentIntent.expires_at > now,
+            )
+            .update(
+                {"status": "PAID", "matched_payment_id": payment.id},
+                synchronize_session="fetch",
+            )
+        )
+        if updated != 1:
+            self.db.rollback()
+            return "UNMATCHED", None, None
+
         self.db.commit()
+        self._notify_status(intent_id, "PAID")
+        self.db.refresh(payment)
+        self.db.refresh(active_intent)
+        return "MATCHED", payment, active_intent
 
-        # Fire PostgreSQL NOTIFY for real-time WebSocket clients
+    def mark_intent_paid(self, intent: PaymentIntent, payment_id: int) -> bool:
+        """Atomically mark a PENDING intent as PAID; returns False if already transitioned."""
+        updated = (
+            self.db.query(PaymentIntent)
+            .filter(PaymentIntent.id == intent.id, PaymentIntent.status == "PENDING")
+            .update(
+                {"status": "PAID", "matched_payment_id": payment_id},
+                synchronize_session="fetch",
+            )
+        )
+        if updated != 1:
+            self.db.rollback()
+            return False
+
+        self.db.commit()
         self._notify_status(str(intent.id), "PAID")
-
         self.db.refresh(intent)
+        return True
 
-    def cancel_intent(self, intent: PaymentIntent) -> PaymentIntent:
-        """Mark a pending intent as CANCELLED and notify WebSocket subscribers."""
-        intent.status = "CANCELLED"  # type: ignore
+    def cancel_intent(self, intent: PaymentIntent) -> Optional[PaymentIntent]:
+        """Atomically mark a PENDING intent as CANCELLED and notify WebSocket subscribers."""
+        updated = (
+            self.db.query(PaymentIntent)
+            .filter(PaymentIntent.id == intent.id, PaymentIntent.status == "PENDING")
+            .update({"status": "CANCELLED"}, synchronize_session="fetch")
+        )
+        if updated != 1:
+            self.db.rollback()
+            return None
+
         self.db.commit()
         self._notify_status(str(intent.id), "CANCELLED")
         self.db.refresh(intent)
         return intent
 
     def expire_old_intents(self) -> int:
-        """Fix #3/#8: Bulk expire — called by the cleanup worker. Returns count."""
+        """Fix #3/#8: Bulk expire overdue PENDING intents atomically without overwriting PAID/CANCELLED."""
         now = utcnow()
-        expired = (
-            self.db.query(PaymentIntent)
+        candidate_ids = [
+            str(row[0])
+            for row in self.db.query(PaymentIntent.id)
             .filter(PaymentIntent.status == "PENDING", PaymentIntent.expires_at <= now)
             .all()
-        )
-        for intent in expired:
-            intent.status = "EXPIRED"  # type: ignore
+        ]
+        if not candidate_ids:
+            return 0
+
+        expired_ids: list[str] = []
+        for intent_id in candidate_ids:
+            updated = (
+                self.db.query(PaymentIntent)
+                .filter(
+                    PaymentIntent.id == intent_id,
+                    PaymentIntent.status == "PENDING",
+                    PaymentIntent.expires_at <= now,
+                )
+                .update({"status": "EXPIRED"}, synchronize_session="fetch")
+            )
+            if updated == 1:
+                expired_ids.append(intent_id)
+
         self.db.commit()
-        for intent in expired:
-            self._notify_status(str(intent.id), "EXPIRED")
-        return len(expired)
+        for intent_id in expired_ids:
+            self._notify_status(intent_id, "EXPIRED")
+        return len(expired_ids)
 
     # --- Webhook Processing ---
     def payment_exists(self, message_id: int, chat_username: str, merchant_id: str) -> bool:

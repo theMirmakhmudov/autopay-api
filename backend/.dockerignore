@@ -1,11 +1,16 @@
 venv/
+.venv/
 .env
+**/.env
+**/.env.*
 *.db
+**/*.db
 *.session
+**/*.session
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
 dist/
 *.egg-info/
-__pycache__/
+**/__pycache__/
 tests/

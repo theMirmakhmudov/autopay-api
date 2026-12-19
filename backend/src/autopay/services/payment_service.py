@@ -9,7 +9,9 @@ from typing import Optional
 import httpx
 from sqlalchemy.orm import Session
 
-from autopay.core.security import validate_webhook_url
+from autopay.core.encryption import create_ws_token, decrypt_webhook_secret
+from autopay.core.security import create_ssrf_safe_transport, validate_webhook_url_async
+from autopay.core.ws_hub import payment_ws_hub
 from autopay.models.payment import PaymentIntent, ProcessedPayment, utcnow
 from autopay.repositories.payment_repo import PaymentRepository
 from autopay.schemas.payload import (
@@ -51,8 +53,11 @@ class PaymentService:
         """
         expires_at = utcnow() + timedelta(minutes=5)
         base_tiyins = round(request.base_amount * 100)
+        if base_tiyins <= 0:
+            raise ValueError("Payment amount must be greater than 0")
 
         self.repo.lock_merchant(merchant_id)
+        expired_ids = self.repo.expire_merchant_stale_intents(merchant_id)
         used_amounts = self.repo.get_active_expected_amounts_in_range(
             merchant_id, base_tiyins, base_tiyins + MAX_COLLISION_OFFSET_TIYINS
         )
@@ -64,6 +69,11 @@ class PaymentService:
                 break
 
         if expected_tiyins is None:
+            if expired_ids:
+                self.db.commit()
+                self.repo.notify_expired_intents(expired_ids)
+                for expired_id in expired_ids:
+                    payment_ws_hub.publish(expired_id, "EXPIRED")
             raise CollisionCapExceededError(
                 "Too many concurrent payments for this amount. Please wait a moment and try again."
             )
@@ -78,14 +88,21 @@ class PaymentService:
             expires_at=expires_at,
         )
 
+        if expired_ids:
+            self.repo.notify_expired_intents(expired_ids)
+            for expired_id in expired_ids:
+                payment_ws_hub.publish(expired_id, "EXPIRED")
+
+        intent_id = str(intent.id)
         return CreatePaymentResponse(
-            payment_id=str(intent.id),
+            payment_id=intent_id,
             status=str(intent.status),
             base_amount=float(intent.base_amount_tiyins) / 100.0,
             has_collision=has_collision,
             force_wait=force_wait,
             expected_amount=float(intent.expected_amount_tiyins) / 100.0,
             expires_at=intent.expires_at,  # type: ignore
+            ws_token=create_ws_token(merchant_id, intent_id),
         )
 
     def get_payment_status(self, merchant_id: str, payment_id: str) -> PaymentStatusResponse:
@@ -101,7 +118,7 @@ class PaymentService:
         )
 
     def cancel_payment_intent(self, merchant_id: str, payment_id: str) -> PaymentIntent:
-        """Cancel a PENDING payment intent for the merchant."""
+        """Atomically cancel a PENDING payment intent for the merchant."""
         intent = self.repo.get_intent(payment_id, merchant_id)
         if not intent:
             raise PaymentNotFoundError("Payment not found")
@@ -109,26 +126,35 @@ class PaymentService:
             raise PaymentNotPendingError(
                 f"Cannot cancel a payment with status '{intent.status}'"
             )
-        return self.repo.cancel_intent(intent)
+        cancelled = self.repo.cancel_intent(intent)
+        if cancelled is None:
+            refreshed = self.repo.get_intent(payment_id, merchant_id)
+            current_status = refreshed.status if refreshed else "UNKNOWN"
+            raise PaymentNotPendingError(
+                f"Cannot cancel a payment with status '{current_status}'"
+            )
+        return cancelled
 
     def process_telegram_webhook(self, payload: TelegramWebhookPayload, merchant_id: str) -> dict:
         """
-        Parses and matches an incoming Telegram message to a pending PaymentIntent.
-        Fix #1: Comparison done in tiyins.
-        Fix #2: Webhook firing is async-safe.
+        Parses and atomically matches an incoming Telegram message to a pending PaymentIntent.
         """
         from autopay.services.parsers.dispatcher import ParserDispatcher
 
+        merchant = self.repo.get_merchant_by_id(merchant_id)
+        if not merchant or merchant.is_banned:
+            return {"status": "ERROR", "message": "Merchant account is unavailable"}
+
         dispatcher = ParserDispatcher()
 
-        # 1. Idempotency
+        # 1. Fast-path idempotency check (DB unique constraint enforces under concurrency)
         if self.repo.payment_exists(payload.message_id, payload.chat_username, merchant_id):
             return {"status": "DUPLICATE", "message": "Already processed"}
 
         # 2. Parse
         parsed_data = dispatcher.dispatch(payload.chat_username, payload.raw_text)
 
-        if not parsed_data:
+        if not parsed_data or int(parsed_data.get("amount_tiyins", 0)) <= 0:
             self.repo.save_unparsed_message(
                 merchant_id=merchant_id,
                 message_id=payload.message_id,
@@ -138,8 +164,8 @@ class PaymentService:
             )
             return {"status": "ERROR", "message": "Parse failed. Saved to DLQ."}
 
-        # 3. Save payment (amounts already in tiyins from parser)
-        amount_tiyins = parsed_data["amount_tiyins"]
+        # 3. Prepare payment data (amounts already in positive integer tiyins)
+        amount_tiyins = int(parsed_data["amount_tiyins"])
         db_payment_data = {
             "merchant_id": merchant_id,
             "message_id": payload.message_id,
@@ -154,10 +180,8 @@ class PaymentService:
         }
 
         # 4. Enforce receiving card mask if configured by merchant
-        merchant = self.repo.get_merchant_by_id(merchant_id)
-        if merchant and merchant.receiving_card_mask:
+        if merchant.receiving_card_mask:
             receiver_card = parsed_data.get("receiver_card_info")
-            # Compare the last 4 digits (ignoring asterisks)
             mask_digits = merchant.receiving_card_mask.replace("*", "").strip()
             if not receiver_card or not receiver_card.endswith(mask_digits):
                 self.repo.save_unparsed_message(
@@ -165,33 +189,41 @@ class PaymentService:
                     message_id=payload.message_id,
                     chat_username=payload.chat_username,
                     raw_text=payload.raw_text,
-                    error_reason=f"Card mismatch: Expected {merchant.receiving_card_mask}, got {receiver_card}",
+                    error_reason=(
+                        f"Card mismatch: Expected {merchant.receiving_card_mask}, "
+                        f"got {receiver_card}"
+                    ),
                 )
                 return {
                     "status": "ERROR",
                     "message": f"Card mismatch: Expected {merchant.receiving_card_mask}",
                 }
 
-        # 5. Match to a pending intent — Fix #1: integer comparison, no float bugs
-        active_intent = self.repo.get_active_intent_by_amount(merchant_id, amount_tiyins)
+        # 5. Atomically persist payment and transition matching PENDING intent to PAID
+        outcome, saved_payment, active_intent = self.repo.match_and_save_payment(
+            db_payment_data, merchant_id, amount_tiyins
+        )
 
-        if active_intent:
-            db_payment_data["status"] = "MATCHED"
-            saved_payment = self.repo.save_payment(db_payment_data)
-            self.repo.mark_intent_paid(active_intent, saved_payment.id)
+        if outcome == "DUPLICATE":
+            return {"status": "DUPLICATE", "message": "Already processed"}
 
-            merchant = self.repo.get_merchant_by_id(merchant_id)
+        if outcome == "MATCHED" and saved_payment and active_intent:
+            payment_ws_hub.publish(str(active_intent.id), "PAID")
+            fresh_merchant = self.repo.get_merchant_by_id(merchant_id)
+            webhook_url = fresh_merchant.webhook_url if fresh_merchant else None
+            webhook_secret = (
+                decrypt_webhook_secret(fresh_merchant.webhook_secret) if fresh_merchant else None
+            )
             return {
                 "status": "PROCESSED_AND_MATCHED",
                 "payment": saved_payment,
                 "intent_id": active_intent.id,
-                "webhook_url": merchant.webhook_url if merchant else None,
-                "webhook_secret": merchant.webhook_secret if merchant else None,
+                "webhook_url": webhook_url,
+                "webhook_secret": webhook_secret,
             }
-        else:
-            # We explicitly DO NOT save unmatched payments to avoid cluttering the database.
-            return {"status": "PROCESSED_UNMATCHED", "payment": None, "amount": amount_tiyins}
 
+        # Explicitly do not store unmatched transfers to avoid cluttering the database.
+        return {"status": "PROCESSED_UNMATCHED", "payment": None, "amount": amount_tiyins}
 
     def get_stats(self) -> dict:
         total_intents = self.db.query(PaymentIntent).count()
@@ -224,12 +256,18 @@ class PaymentService:
 
     def get_recent_unparsed_errors(self, limit: int = 5):
         from autopay.models.payment import UnparsedMessage
-        return self.db.query(UnparsedMessage).filter(
-            UnparsedMessage.is_resolved == False
-        ).order_by(UnparsedMessage.date_received.desc()).limit(limit).all()
+
+        return (
+            self.db.query(UnparsedMessage)
+            .filter(UnparsedMessage.is_resolved == False)
+            .order_by(UnparsedMessage.date_received.desc())
+            .limit(limit)
+            .all()
+        )
 
     def get_payments_paginated(self, offset: int, limit: int):
         from autopay.models.payment import Merchant
+
         total_count = self.db.query(ProcessedPayment).count()
         payments = (
             self.db.query(ProcessedPayment, Merchant)
@@ -250,11 +288,10 @@ async def fire_webhook_with_retry(
     secret: Optional[str] = None,
 ):
     """
-    Fix #2: Properly async webhook firing.
-    Fix #10: Retries 3 times with exponential backoff (1s, 2s, 4s).
-    Security: Signs the payload using HMAC-SHA256 if a secret is provided.
+    Async webhook delivery with 3-attempt exponential backoff (1s, 2s, 4s),
+    HMAC-SHA256 signing, off-loop URL validation, and DNS-pinned SSRF protection.
     """
-    is_valid, reason = validate_webhook_url(webhook_url)
+    is_valid, reason = await validate_webhook_url_async(webhook_url)
     if not is_valid:
         logger.warning(f"Blocked webhook delivery to invalid URL {webhook_url}: {reason}")
         return
@@ -271,11 +308,17 @@ async def fire_webhook_with_retry(
 
     payload_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     headers = {"Content-Type": "application/json"}
-    if secret:
-        signature = hmac.new(secret.encode("utf-8"), payload_bytes, hashlib.sha256).hexdigest()
+    plain_secret = decrypt_webhook_secret(secret) if secret else None
+    if plain_secret:
+        signature = hmac.new(
+            plain_secret.encode("utf-8"), payload_bytes, hashlib.sha256
+        ).hexdigest()
         headers["X-Webhook-Signature"] = signature
 
-    async with httpx.AsyncClient(follow_redirects=False) as client:
+    transport = create_ssrf_safe_transport()
+    async with httpx.AsyncClient(
+        transport=transport, follow_redirects=False, trust_env=False
+    ) as client:
         for attempt in range(3):
             try:
                 resp = await client.post(
@@ -290,4 +333,3 @@ async def fire_webhook_with_retry(
                 await asyncio.sleep(wait)
 
     logger.error(f"Webhook permanently failed after 3 attempts for intent {intent_id}")
-

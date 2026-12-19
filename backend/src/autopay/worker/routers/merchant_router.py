@@ -25,8 +25,8 @@ from telethon.sessions import StringSession
 
 from autopay.core.config import settings
 from autopay.core.database import SessionLocal
-from autopay.core.encryption import encrypt_session
-from autopay.core.security import validate_webhook_url
+from autopay.core.encryption import decrypt_webhook_secret, encrypt_session
+from autopay.core.security import validate_webhook_url_async
 from autopay.services.merchant_service import MerchantService
 from autopay.worker.i18n import (
     DEFAULT_LANGUAGE,
@@ -46,6 +46,7 @@ router = Router()
 # We will share this dictionary with the main module or keep it here
 user_states: dict[int, dict] = {}
 AUTH_STATE_TTL_SECONDS = 600
+_CARD_MASK_PATTERN = re.compile(r"^\*?\d{4}$")
 
 
 class AuthFlow(StatesGroup):
@@ -57,6 +58,13 @@ class AuthFlow(StatesGroup):
 def get_services():
     db = SessionLocal()
     return MerchantService(db), db
+
+
+def _is_private_chat(message: Any) -> bool:
+    chat = getattr(message, "chat", None)
+    if chat is None:
+        return True
+    return getattr(chat, "type", "private") == "private"
 
 
 def _extract_login_code(raw_text: str) -> str:
@@ -142,7 +150,9 @@ async def _cleanup_state(user_id: int, state: FSMContext):
 
 @router.message(CommandStart())
 async def cmd_start(message: Message, state: FSMContext):
-    await _cleanup_state(message.from_user.id, state)  # type: ignore
+    if not _is_private_chat(message) or not message.from_user:
+        return
+    await _cleanup_state(message.from_user.id, state)
     await message.answer_rich(
         rich_message=InputRichMessage(markdown=LANGUAGE_PICKER_PROMPT),
         reply_markup=get_language_keyboard(prefix="lang_start_"),
@@ -189,6 +199,8 @@ async def cb_start_language(query: CallbackQuery, state: FSMContext):
 
 @router.message(Command("language"))
 async def cmd_language(message: Message):
+    if not _is_private_chat(message):
+        return
     await message.answer_rich(
         rich_message=InputRichMessage(markdown=LANGUAGE_PICKER_PROMPT),
         reply_markup=get_language_keyboard(prefix="lang_pick_"),
@@ -214,13 +226,15 @@ async def cb_pick_language(query: CallbackQuery):
 
 @router.message(Command("credentials"))
 async def cmd_credentials(message: Message):
-    user_id = message.from_user.id  # type: ignore
+    if not _is_private_chat(message) or not message.from_user:
+        return
+    user_id = message.from_user.id
     lang = get_user_lang(user_id)
     merchant_service, db = get_services()
     try:
         merchant = merchant_service.get_merchant_by_telegram_id(user_id)
 
-        if not merchant:
+        if not merchant or merchant.is_banned:
             await message.answer_rich(
                 rich_message=InputRichMessage(
                     markdown=t("not_connected_start", lang, icon=e("warning", "⚠️"))
@@ -228,6 +242,7 @@ async def cmd_credentials(message: Message):
             )
             return
 
+        plain_webhook_secret = decrypt_webhook_secret(merchant.webhook_secret)
         await message.answer_rich(
             rich_message=InputRichMessage(
                 markdown=t(
@@ -239,7 +254,7 @@ async def cmd_credentials(message: Message):
                     globe=e("globe", "🌐"),
                     warning=e("warning", "⚠️"),
                     merchant_id=merchant.id,
-                    webhook_secret=merchant.webhook_secret,
+                    webhook_secret=plain_webhook_secret,
                     webhook_url=merchant.webhook_url or t("not_set", lang),
                 )
             )
@@ -250,9 +265,9 @@ async def cmd_credentials(message: Message):
 
 @router.message(Command("setcard"))
 async def cmd_setcard(message: Message):
-    if not message.text:
+    if not _is_private_chat(message) or not message.text or not message.from_user:
         return
-    user_id = message.from_user.id  # type: ignore
+    user_id = message.from_user.id
     lang = get_user_lang(user_id)
     parts = message.text.split(" ", 1)
     if len(parts) < 2:
@@ -260,22 +275,24 @@ async def cmd_setcard(message: Message):
             rich_message=InputRichMessage(markdown=t("setcard_usage", lang))
         )
         return
-    mask = parts[1].strip()
-    mask_digits = mask.replace("*", "").strip()
-    if not mask_digits.isdigit() or len(mask_digits) != 4:
+    raw_mask = parts[1].strip()
+    if not _CARD_MASK_PATTERN.fullmatch(raw_mask):
         await message.answer_rich(
             rich_message=InputRichMessage(
                 markdown=t("setcard_invalid", lang, icon=e("warning", "⚠️"))
             )
         )
         return
+    normalized_mask = f"*{raw_mask.lstrip('*')}"
 
     merchant_service, db = get_services()
     try:
-        success = merchant_service.set_receiving_card_mask(user_id, mask)
+        success = merchant_service.set_receiving_card_mask(user_id, normalized_mask)
         if success:
             await message.answer_rich(
-                rich_message=InputRichMessage(markdown=t("setcard_saved", lang, mask=mask))
+                rich_message=InputRichMessage(
+                    markdown=t("setcard_saved", lang, mask=normalized_mask)
+                )
             )
         else:
             await message.answer_rich(
@@ -289,7 +306,9 @@ async def cmd_setcard(message: Message):
 
 @router.message(Command("unsetcard"))
 async def cmd_unsetcard(message: Message):
-    user_id = message.from_user.id  # type: ignore
+    if not _is_private_chat(message) or not message.from_user:
+        return
+    user_id = message.from_user.id
     lang = get_user_lang(user_id)
     merchant_service, db = get_services()
     try:
@@ -312,10 +331,26 @@ async def cmd_unsetcard(message: Message):
 
 @router.message(Command("setwebhook"))
 async def cmd_setwebhook(message: Message):
-    if not message.text:
+    if not _is_private_chat(message) or not message.text or not message.from_user:
         return
-    user_id = message.from_user.id  # type: ignore
+    user_id = message.from_user.id
     lang = get_user_lang(user_id)
+
+    # Authorize merchant BEFORE performing any DNS/URL validation so unauthenticated
+    # or banned users cannot probe internal DNS or block the worker loop.
+    merchant_service, db = get_services()
+    try:
+        merchant = merchant_service.get_merchant_by_telegram_id(user_id)
+        if not merchant or merchant.is_banned:
+            await message.answer_rich(
+                rich_message=InputRichMessage(
+                    markdown=t("not_connected_short", lang, icon=e("sad", "😔"))
+                )
+            )
+            return
+    finally:
+        db.close()
+
     parts = message.text.split(" ", 1)
     if len(parts) < 2:
         await message.answer_rich(
@@ -323,7 +358,7 @@ async def cmd_setwebhook(message: Message):
         )
         return
     url = parts[1].strip()
-    is_valid, reason = validate_webhook_url(url)
+    is_valid, reason = await validate_webhook_url_async(url)
     if not is_valid:
         await message.answer_rich(
             rich_message=InputRichMessage(
@@ -355,7 +390,9 @@ async def cmd_setwebhook(message: Message):
 
 @router.message(Command("disconnect"))
 async def cmd_disconnect(message: Message):
-    user_id = message.from_user.id  # type: ignore
+    if not _is_private_chat(message) or not message.from_user:
+        return
+    user_id = message.from_user.id
     lang = get_user_lang(user_id)
     merchant_service, db = get_services()
     try:
@@ -363,6 +400,7 @@ async def cmd_disconnect(message: Message):
 
         if merchant_id:
             import autopay.worker.aiogram_bot as main_bot
+
             if main_bot._client_manager:
                 await main_bot._client_manager.stop_client(merchant_id)
 
@@ -381,8 +419,24 @@ async def cmd_disconnect(message: Message):
 
 @router.message(AuthFlow.AWAITING_PHONE)
 async def process_phone(message: Message, state: FSMContext):
-    user_id = message.from_user.id  # type: ignore
+    if not _is_private_chat(message) or not message.from_user:
+        return
+    user_id = message.from_user.id
     lang = get_user_lang(user_id)
+
+    merchant_service, db = get_services()
+    try:
+        is_allowed = is_admin(user_id) or merchant_service.is_allowed_merchant(user_id)
+    finally:
+        db.close()
+
+    if not is_allowed:
+        await _cleanup_state(user_id, state)
+        await message.answer_rich(
+            rich_message=InputRichMessage(markdown=t("access_denied", lang, icon=e("cross", "❌")))
+        )
+        return
+
     if not message.text:
         await message.answer_rich(
             rich_message=InputRichMessage(
@@ -399,12 +453,22 @@ async def process_phone(message: Message, state: FSMContext):
         )
         return
     await _prune_stale_user_states()
+
+    # Clean up any prior pending Telethon client for this user before creating a new one
+    prev_state = user_states.pop(user_id, None)
+    if prev_state:
+        prev_client = prev_state.get("temp_client")
+        if prev_client and prev_client.is_connected():
+            await prev_client.disconnect()
+
     await message.answer_rich(
         rich_message=InputRichMessage(
             markdown=t("sending_code", lang, icon=e("email_send", "📨"))
         )
     )
-    temp_client = TelegramClient(StringSession(), settings.TELEGRAM_API_ID, settings.TELEGRAM_API_HASH)
+    temp_client = TelegramClient(
+        StringSession(), settings.TELEGRAM_API_ID, settings.TELEGRAM_API_HASH
+    )
     await temp_client.connect()
     try:
         sent = await temp_client.send_code_request(text)
@@ -510,7 +574,9 @@ async def _attempt_sign_in(
 
 @router.message(AuthFlow.AWAITING_CODE)
 async def process_code(message: Message, state: FSMContext):
-    user_id = message.from_user.id  # type: ignore
+    if not _is_private_chat(message) or not message.from_user:
+        return
+    user_id = message.from_user.id
     lang = get_user_lang(user_id)
     code = _extract_login_code(message.text or "")
     if not (5 <= len(code) <= 6):
@@ -635,7 +701,9 @@ async def cb_keypad_action(query: CallbackQuery, state: FSMContext):
 
 @router.message(AuthFlow.AWAITING_2FA)
 async def process_2fa(message: Message, state: FSMContext):
-    user_id = message.from_user.id  # type: ignore
+    if not _is_private_chat(message) or not message.from_user:
+        return
+    user_id = message.from_user.id
     lang = get_user_lang(user_id)
     if not message.text:
         await message.answer_rich(
@@ -652,7 +720,7 @@ async def process_2fa(message: Message, state: FSMContext):
     data = await state.get_data()
     phone = data["phone"]
     udata = user_states.get(user_id, {})
-    temp_client: TelegramClient = udata.get("temp_client")
+    temp_client: TelegramClient | None = udata.get("temp_client")
     if not temp_client:
         await message.answer_rich(
             rich_message=InputRichMessage(
@@ -688,12 +756,23 @@ async def _finish_login(
 
     merchant_service, db = get_services()
     try:
-        merchant, is_new, raw_api_key = merchant_service.update_merchant_session(
-            uid,
-            phone,
-            encrypted_session,
-        )
-        merchant_id = merchant.id
+        try:
+            merchant, is_new, raw_api_key = merchant_service.update_merchant_session(
+                uid,
+                phone,
+                encrypted_session,
+            )
+        except PermissionError:
+            await temp_client.disconnect()
+            await state.clear()
+            user_states.pop(uid, None)
+            await message.answer_rich(
+                rich_message=InputRichMessage(
+                    markdown=t("access_denied", lang, icon=e("cross", "❌"))
+                )
+            )
+            return
+        merchant_id = str(merchant.id)
         raw_key_to_show = raw_api_key if is_new else "********"
         db.refresh(merchant)
         db.expunge(merchant)
@@ -705,7 +784,10 @@ async def _finish_login(
     user_states.pop(uid, None)
 
     import autopay.worker.aiogram_bot as main_bot
+
     if main_bot._client_manager:
+        if hasattr(main_bot._client_manager, "stop_client"):
+            await main_bot._client_manager.stop_client(merchant_id)
         await main_bot._client_manager.start_client(merchant)
 
     msg = f"{t('login_success_header', lang, icon=e('party', '🎉'))}\n\n"

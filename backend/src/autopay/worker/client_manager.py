@@ -28,7 +28,11 @@ class ClientManager:
         try:
             merchants = (
                 db.query(Merchant)
-                .filter(Merchant.is_connected == True, Merchant.encrypted_session != None)
+                .filter(
+                    Merchant.is_connected == True,
+                    Merchant.is_banned == False,
+                    Merchant.encrypted_session != None,
+                )
                 .all()
             )
             for merchant in merchants:
@@ -39,10 +43,10 @@ class ClientManager:
     async def start_client(self, merchant: Merchant):
         if merchant.id in self.clients:
             return
-        if not merchant.encrypted_session:
+        if merchant.is_banned or not merchant.encrypted_session:
             return
 
-        merchant_id = merchant.id
+        merchant_id = str(merchant.id)
 
         try:
             plain_session = decrypt_session(merchant.encrypted_session)
@@ -82,7 +86,7 @@ class ClientManager:
             payload = TelegramWebhookPayload(
                 message_id=event.id,
                 chat_username=sender_username,
-                raw_text=event.raw_text,
+                raw_text=(event.raw_text or "")[:4096],
                 date_received=event.date,
             )
 
@@ -99,7 +103,6 @@ class ClientManager:
                     f"[{merchant_id}] MATCHED intent={intent_id} amount={payment.amount} UZS"
                 )
 
-                # Fix #2 + #10: Properly async, 3-attempt retry
                 if webhook_url:
                     task = asyncio.create_task(
                         fire_webhook_with_retry(
@@ -112,9 +115,6 @@ class ClientManager:
                     )
                     self._webhook_tasks.add(task)
                     task.add_done_callback(self._webhook_tasks.discard)
-
-                # Webhook fires silently. We don't spam the merchant bot anymore.
-                pass
 
             elif result["status"] == "PROCESSED_UNMATCHED":
                 logger.warning(
@@ -135,7 +135,6 @@ class ClientManager:
         ]
 
         try:
-            # We must copy keys because we might modify the dict during iteration
             for merchant_id, client in list(self.clients.items()):
                 try:
                     if not client.is_connected():
@@ -144,13 +143,11 @@ class ClientManager:
                 except errors.UnauthorizedError:
                     logger.warning(f"Session revoked or unauthorized for merchant {merchant_id}")
 
-                    # Mark as disconnected
                     merchant = db.query(Merchant).filter(Merchant.id == merchant_id).first()
                     if merchant:
                         merchant.is_connected = False
                         db.commit()
 
-                        # Try notifying the merchant
                         raw_tg_id = merchant.telegram_id
                         if not raw_tg_id and merchant.name.startswith("Merchant_"):
                             raw_tg_id = merchant.name.split("_", 1)[1]
@@ -166,7 +163,6 @@ class ClientManager:
                                     f"Failed to notify merchant {merchant_id} of disconnect: {e}"
                                 )
 
-                        # Notify admins
                         if bot is not None:
                             admin_msg = f"🚨 <b>Merchant Disconnected</b>\n\nMerchant ID: <code>{merchant.id}</code>\nPhone: <code>{merchant.phone_number}</code>\n\nThe userbot session was terminated. They have been automatically marked as disconnected."
                             for admin_id in admin_ids:
@@ -179,10 +175,8 @@ class ClientManager:
                                         f"Failed to notify admin {admin_id} of disconnect: {e}"
                                     )
 
-                    # Stop the client on our end
                     await self.stop_client(merchant_id)
                 except Exception as e:
-                    # Other exceptions (like network errors) shouldn't cause a forced disconnect
                     logger.error(f"Error during health check for {merchant_id}: {e}")
         finally:
             db.close()

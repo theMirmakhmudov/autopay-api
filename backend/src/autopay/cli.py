@@ -10,6 +10,32 @@ import uvicorn
 from alembic import command
 from alembic.config import Config
 
+_SENSITIVE_ENV_KEYS = {
+    "TELEGRAM_API_HASH",
+    "MANAGEMENT_BOT_TOKEN",
+    "CLOUDFLARE_TUNNEL_TOKEN",
+    "ENCRYPTION_KEY",
+    "POSTGRES_PASSWORD",
+    "INTERNAL_WEBHOOK_SECRET",
+}
+
+
+def _write_private_file(path: str, content: str) -> None:
+    """Write a secret-bearing file with owner-only (0600) permissions."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(content)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def _mask_secret(value: str) -> str:
+    if len(value) <= 6:
+        return "****"
+    return f"****{value[-4:]}"
+
 
 def get_alembic_config():
     """Return the programmatic Alembic config."""
@@ -54,11 +80,10 @@ ADMIN_TELEGRAM_IDS={admin_ids}
 ENCRYPTION_KEY={encryption_key}
 SENTRY_DSN=
 """
-    with open(".env", "w") as f:
-        f.write(env_template)
+    _write_private_file(".env", env_template)
 
     print("-" * 40)
-    print("✅ .env file successfully created!")
+    print("✅ .env file successfully created (permissions: 0600)!")
     print("Next steps:")
     print("  1. Run 'autopay upgrade' to initialize the database.")
     print("  2. Run 'autopay start' to boot the server and background worker.\n")
@@ -77,7 +102,7 @@ def deploy_command(args):
     # Parse existing .env if present
     env_data = {}
     if os.path.exists(".env"):
-        with open(".env", "r") as f:
+        with open(".env", "r", encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
                 if line and not line.startswith("#") and "=" in line:
@@ -87,7 +112,10 @@ def deploy_command(args):
     def prompt_env(prompt_msg, key_name):
         default_val = env_data.get(key_name, "")
         if default_val:
-            display_prompt = f"{prompt_msg} [{default_val}]: "
+            shown_default = (
+                _mask_secret(default_val) if key_name in _SENSITIVE_ENV_KEYS else default_val
+            )
+            display_prompt = f"{prompt_msg} [{shown_default}]: "
         else:
             display_prompt = f"{prompt_msg}: "
 
@@ -212,7 +240,7 @@ services:
     image: nginx:alpine
     container_name: autopay_nginx
     ports:
-      - "80:80"
+      - "127.0.0.1:8088:80"
     volumes:
       - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
     depends_on:
@@ -267,22 +295,19 @@ CLOUDFLARE_TUNNEL_TOKEN={tunnel_token}
     # Write files
     os.makedirs("nginx", exist_ok=True)
 
-    with open("docker-compose.yml", "w") as f:
+    with open("docker-compose.yml", "w", encoding="utf-8") as f:
         f.write(compose_template)
-    with open("nginx/nginx.conf", "w") as f:
+    with open("nginx/nginx.conf", "w", encoding="utf-8") as f:
         f.write(nginx_template)
 
     if not os.path.exists(".env"):
-        with open(".env", "w") as f:
-            f.write(env_template)
+        _write_private_file(".env", env_template)
     else:
-        # Prompt to overwrite .env
         overwrite_env = input(
             "⚠️ A .env file already exists. Do you want to overwrite it with these new credentials? (y/N): "
         )
         if overwrite_env.lower() == "y":
-            with open(".env", "w") as f:
-                f.write(env_template)
+            _write_private_file(".env", env_template)
 
     print("\n✅ Production deployment files generated successfully!")
     print("\n⚠️ IMPORTANT: You are using a Remotely Managed Cloudflare Tunnel.")
@@ -314,7 +339,6 @@ def start_command(args):
     """Start both the FastAPI backend and the background worker simultaneously."""
     print("🚀 Starting AutopayBot Full System...")
 
-    # Run both commands as subprocesses
     web_process = subprocess.Popen(
         [sys.executable, "-m", "autopay", "web", "--host", args.host, "--port", str(args.port)]
     )
@@ -360,10 +384,10 @@ def main():
     subparsers = parser.add_subparsers(dest="command", help="Available commands")
 
     # init
-    parser_init = subparsers.add_parser("init", help="Interactive .env configuration wizard")
+    subparsers.add_parser("init", help="Interactive .env configuration wizard")
 
     # deploy
-    parser_deploy = subparsers.add_parser(
+    subparsers.add_parser(
         "deploy", help="Generate docker-compose.yml for production deployment"
     )
 
@@ -375,7 +399,7 @@ def main():
     parser_start.add_argument("--port", type=int, default=8000, help="Port to bind (default: 8000)")
 
     # upgrade
-    parser_upgrade = subparsers.add_parser("upgrade", help="Run database migrations")
+    subparsers.add_parser("upgrade", help="Run database migrations")
 
     # web
     parser_web = subparsers.add_parser("web", help="Start the FastAPI web server only")
@@ -384,10 +408,10 @@ def main():
     parser_web.add_argument("--reload", action="store_true", help="Enable auto-reload")
 
     # worker
-    parser_worker = subparsers.add_parser("worker", help="Start the background worker only")
+    subparsers.add_parser("worker", help="Start the background worker only")
 
     # update
-    parser_update = subparsers.add_parser(
+    subparsers.add_parser(
         "update", help="Pull latest images and restart Docker containers"
     )
 

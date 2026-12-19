@@ -36,6 +36,7 @@ dependencies = [
     "asyncpg",
     "websockets",
     "httpx",
+    "httpcore",
     "slowapi",
     "python-dotenv",
     "alembic",
