@@ -473,3 +473,34 @@ def test_alembic_security_migration_dedups_and_encrypts(tmp_path, monkeypatch):
     command.downgrade(cfg, "c3d4e5f6a7b8")
     command.upgrade(cfg, "head")
     engine.dispose()
+
+
+def test_sentry_event_scrubber_strips_locals_and_secrets():
+    from autopay.core.sentry import scrub_sentry_event
+
+    event = {
+        "exception": {
+            "values": [
+                {
+                    "stacktrace": {
+                        "frames": [
+                            {"filename": "merchant_router.py", "vars": {"password": "secret"}}
+                        ]
+                    }
+                }
+            ]
+        },
+        "request": {
+            "headers": {"X-API-Key": "raw_key", "Host": "pay.multico.uz"},
+            "cookies": {"sid": "123"},
+            "data": {"secret": "val"},
+            "query_string": "ws_token=abc",
+        },
+    }
+    cleaned = scrub_sentry_event(event, {})
+    assert "vars" not in cleaned["exception"]["values"][0]["stacktrace"]["frames"][0]
+    assert cleaned["request"]["headers"]["X-API-Key"] == "[Filtered]"
+    assert cleaned["request"]["headers"]["Host"] == "pay.multico.uz"
+    assert "cookies" not in cleaned["request"]
+    assert "data" not in cleaned["request"]
+    assert "query_string" not in cleaned["request"]

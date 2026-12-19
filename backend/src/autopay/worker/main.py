@@ -1,10 +1,8 @@
 import asyncio
 import logging
-import os
-
-import sentry_sdk
 
 from autopay.core.config import settings
+from autopay.core.sentry import init_sentry
 from autopay.worker.aiogram_bot import bot, dp, set_client_manager, set_menus
 from autopay.worker.client_manager import ClientManager
 
@@ -12,14 +10,7 @@ BOT_TOKEN = settings.MANAGEMENT_BOT_TOKEN
 API_ID = settings.TELEGRAM_API_ID
 API_HASH = settings.TELEGRAM_API_HASH
 
-sentry_dsn = os.getenv("SENTRY_DSN")
-if sentry_dsn:
-    sentry_sdk.init(
-        dsn=sentry_dsn,
-        traces_sample_rate=1.0,
-        send_default_pii=False,
-        include_local_variables=False,
-    )
+init_sentry()
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 logger = logging.getLogger(__name__)
